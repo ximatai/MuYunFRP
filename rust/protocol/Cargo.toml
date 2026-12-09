@@ -3,3 +3,6 @@ name = "muyun-frp-protocol"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+
+[dependencies]
+bytes = "1"

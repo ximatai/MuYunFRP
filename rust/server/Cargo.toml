@@ -4,10 +4,13 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[dependencies]
+muyun-frp-runtime = { path = "../runtime" }
+tokio.workspace = true
+
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 socket2 = "0.6"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
-tokio-tungstenite = "0.30"
+tokio-rustls.workspace = true
+futures-util.workspace = true
+tokio-tungstenite.workspace = true

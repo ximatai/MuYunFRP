@@ -1,35 +1,93 @@
-# MuYunFRP Rust 开发入口
+# MuYunFRP Rust 本机开发版
 
-Rust 版面向个人和可信环境部署，将内网 TCP 服务接到公网入口。开发分支从 Java 版 `d03f782` 起步，Java 工程用于业务行为对照和切换演练。Rust 版按自身需求设计配置和协议，旧格式兼容为可选项。目前已有构建骨架和回环转发实验，生产转发仍待实现。
-
-## 目录
+当前开发版通过一条 WSS 连接转发一个 TCP 入口。Server 同时接受一个已鉴权的 Agent，Agent 为每条转发连接拨号到同一个 TCP 目标。两个监听地址、Server 的连接地址和目标地址都必须是显式回环地址。Server 等待下一次 Agent 连接，Agent 在传输中断后退出，由操作者重新运行。
 
 | 路径 | 职责 |
 | --- | --- |
-| `server/` | 公网监听、Agent 会话、隧道管理、配置持久化和状态查询。 |
-| `agent/` | Server 建连与重连、内网目标拨号和连接生命周期。 |
-| `protocol/` | 双方共享的帧格式、编解码、协议版本和能力协商。 |
-| `docs/` | 架构设计与上线切换条件。 |
+| `server/` | Server 命令行入口及回环验收 |
+| `agent/` | Agent 命令行入口 |
+| `runtime/` | TLS、鉴权、有界流控与会话内 TCP 转发 |
+| `protocol/` | 实验版协议标识、消息编解码和流控参数 |
+| `docs/` | 架构设计与上线切换条件 |
 
-## 本地检查
+## 运行本机示例
 
-使用稳定版 Rust，需要 `rustfmt` 和 `clippy`。在仓库根目录执行以下命令。当前命令验证构建骨架，后续随实现加入测试。
+需要稳定版 Rust、Python 3 和支持 `req -addext` 的 OpenSSL。在仓库的 `rust/` 目录执行。示例使用三个本地端口，可按需改成空闲端口。两个 Server 监听地址也支持端口 `0`，实际端口会记入日志。
 
 ```sh
-cd rust
+cargo build --locked --workspace
+```
+
+从终端启动 Bash，执行以下代码。它为这次演示生成临时 CA、仅供本机 TLS 使用的证书及随机 token，随后启动目标、Server 和 Agent。
+
+```sh
+(
+  set -e
+  umask 077
+  scratch="$(mktemp -d)"
+  trap 'for pid in ${target_pid:-} ${server_pid:-} ${agent_pid:-}; do kill "$pid" 2>/dev/null || :; done; rm -rf "$scratch"' EXIT
+
+  openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=MuYunFRP-local-CA \
+    -addext 'basicConstraints=critical,CA:TRUE' -keyout "$scratch/ca.key" -out "$scratch/ca.pem"
+  openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost \
+    -keyout "$scratch/server.key" -out "$scratch/server.csr"
+  printf '%s\n' 'subjectAltName=DNS:localhost' 'extendedKeyUsage=serverAuth' \
+    'basicConstraints=critical,CA:FALSE' > "$scratch/server.ext"
+  openssl x509 -req -in "$scratch/server.csr" -CA "$scratch/ca.pem" -CAkey "$scratch/ca.key" \
+    -CAcreateserial -days 2 -extfile "$scratch/server.ext" -out "$scratch/server.pem"
+
+  mkdir "$scratch/www"
+  printf '%s\n' 'MuYunFRP loopback ready' > "$scratch/www/index.html"
+  MUYUN_FRP_TOKEN="$(openssl rand -hex 32)"
+  export MUYUN_FRP_TOKEN
+  python3 -m http.server 18082 --bind 127.0.0.1 --directory "$scratch/www" &
+  target_pid=$!
+  target/debug/muyun-frp-server 127.0.0.1:18080 127.0.0.1:18081 \
+    "$scratch/server.pem" "$scratch/server.key" &
+  server_pid=$!
+  while ! (exec 3<>/dev/tcp/127.0.0.1/18080) 2>/dev/null; do
+    kill -0 "$server_pid"
+    sleep 0.1
+  done
+  target/debug/muyun-frp-agent 127.0.0.1:18080 localhost 127.0.0.1:18082 "$scratch/ca.pem" &
+  agent_pid=$!
+  wait "$agent_pid"
+)
+```
+
+看到 `Agent authenticated` 后，在另一个终端访问业务入口。两次请求各自触发一次 Agent 拨号。
+
+```sh
+curl --fail http://127.0.0.1:18081/ &
+curl --fail http://127.0.0.1:18081/
+wait
+```
+
+两次均返回 `MuYunFRP loopback ready`。按 Ctrl-C 结束示例，退出处理会停止示例进程并删除临时文件。Agent 的 TLS 名称来自命令行，必须与证书中的名称匹配。双方从 `MUYUN_FRP_TOKEN` 读取相同的 1 至 256 字节 token。
+
+## 自动验收
+
+在 `rust/` 下执行。Smoke 脚本使用系统分配的端口，在临时目录生成证书及合成数据，启动 Cargo 实际构建的两个二进制。
+
+```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
+cargo build --locked --workspace
+python3 server/tests/run_local_smoke.py
 ```
 
-端到端测试使用系统分配的端口、独立临时目录和合成数据。Java 对照测试从仓库根目录执行 `./gradlew test`。
+脚本断言错误 token、未知 CA 和错误证书名称会被拒绝，第二个 Agent 无法加入已占用的会话。它验证目标拨号失败后可以继续开流，检查 32 条并发流的接纳上限，并在第三条流因目标停读而积压时验证另外两条流的完整请求、响应和 TCP 半关闭。慢目标恢复后校验已发送的全部字节。两次进程终止分别验证 Server 关闭业务客户端连接和 Agent 关闭目标连接。
 
-## 交付顺序
+## 协议与资源上限
 
-1. **TCP 转发原型。** 验证普通双向流量、multipart 字节一致性、慢连接和并发下的积压上限。根据测试结果决定传输复用与流控协议，再冻结线协议。
-2. **可持续运行。** 补齐 Agent 会话恢复、WSS 和证书校验、单隧道故障隔离，以及配置持久化与实际监听的状态一致性。覆盖两个进程的启动顺序、断网重连、端口冲突和写盘失败。
-3. **可管理的公网入口。** 支持显式选择暴露范围、查询入口地址、执行连通性检查，以及通过现有反向代理让多个域名共用 `443`。先以 CLI 和管理 API 交付。
-4. **实际部署切换。** 用独立端口验证至少一条现有业务隧道，演练切换和回滚，再决定何时将 Rust 版作为默认版本。
+- Agent 通过 TLS 校验证书链及名称，再通过 WSS 发送带有实验版标识 `MuYunFRP-local/1` 的鉴权消息。Server 在允许开流前校验版本和 token。握手最长 10 秒。
+- Server 按会话内递增的 32 位 ID 开流，Agent 返回目标拨号结果。Agent 拨号最长 5 秒，Server 等待开流应答最长 10 秒。开流、数据、额度、FIN 和重置各使用一条二进制 WebSocket 消息。流结束后不复用 ID。
+- 两端各允许 32 条开流中或活跃的 TCP 流。每条流的每个方向有 4 帧额度，每帧最多 16 KiB，即每流每方向 64 KiB、活动流每方向合计 2 MiB。写入目标 TCP 套接字后才归还额度。FIN 排在该方向的数据之后，反方向可继续转发。
+- 每端的 WSS 发送队列另有 352 个消息槽，包含已关闭流可能残留的消息。即使每个槽都是最大数据帧，排队载荷也至多 5.5 MiB，另有 1 条写入中的消息。帧头、读缓冲、TLS 与内核缓冲独立计入进程和系统资源。WSS 单次写入最长 10 秒。
+- 拨号或 TCP 转发失败时关闭对应流。检测到 WSS 中断后结束会话，释放归属该会话的 TCP 套接字与待完成的拨号。失去网络但套接字尚未报告错误时，清理时间取决于传输层检测。
+
+本轮范围是单隧道、单目标、单活跃 Agent 的本机验证。公网接入、受控 RTT 和丢包、长期运行与高并发容量仍待验收。Agent 自动重连、管理 API、配置持久化和生产 TLS 配置留待后续开发。
 
 ## 独立评审
 
@@ -37,6 +95,5 @@ cargo test --locked --workspace
 2. **功能评审。** 架构评审通过后，由另一个独立兄弟 Agent 在修正后的固定提交上构建实际二进制，按 README 在隔离端口和临时目录验证。覆盖正常转发、凭据与证书错误、慢流并发、半关闭和断线清理，并给出执行命令、结果及未覆盖项。发起方负责复核，在实际整合后的分支上验证。
 
 - [架构设计](docs/architecture.md)
-- [原生转发协议草案](docs/transport-proposal.md)
+- [原生转发协议草案与前三轮实验](docs/transport-proposal.md)
 - [迁移与上线验收](docs/migration.md)
-- [Java 版历史协议参考](../docs/protocol.md)
