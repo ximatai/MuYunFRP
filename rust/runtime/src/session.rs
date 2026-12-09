@@ -107,6 +107,15 @@ struct Session {
 }
 
 impl Session {
+    fn new(outgoing: Outgoing) -> Self {
+        Self {
+            outgoing,
+            streams: HashMap::new(),
+            work: FuturesUnordered::new(),
+            last_id: 0,
+        }
+    }
+
     fn start(
         &mut self,
         id: StreamId,
@@ -140,7 +149,11 @@ impl Session {
         self.outgoing.control(id, Frame::Open)
     }
 
-    fn dial(&mut self, id: StreamId, target: SocketAddr) -> Result<()> {
+    fn dial(
+        &mut self,
+        id: StreamId,
+        connect: impl Future<Output = io::Result<TcpStream>> + Send + 'static,
+    ) -> Result<()> {
         if Some(id) != self.last_id.checked_add(1) {
             return Err("out-of-order stream ID".into());
         }
@@ -149,7 +162,7 @@ impl Session {
             return self.outgoing.control(id, Frame::OpenFailed);
         }
         self.start(id, Phase::Dialing, async move {
-            let tcp = timeout(DIAL_TIMEOUT, TcpStream::connect(target))
+            let tcp = timeout(DIAL_TIMEOUT, connect)
                 .await
                 .map_err(io::Error::from)
                 .and_then(|result| result);
@@ -171,7 +184,7 @@ impl Session {
             let Side::Agent(target) = side else {
                 return Err("only Server may open a stream".into());
             };
-            return self.dial(id, *target);
+            return self.dial(id, TcpStream::connect(*target));
         }
         let Some(stream) = self.streams.get_mut(&id) else {
             // In-flight frames may cross a close. IDs are never reused.
@@ -262,12 +275,7 @@ async fn run_with_queue<T: AsyncRead + AsyncWrite + Unpin>(
     mut queue: mpsc::Receiver<Queued>,
 ) -> Result<()> {
     let (mut writer, mut reader) = ws.split();
-    let mut session = Session {
-        outgoing,
-        streams: HashMap::new(),
-        work: FuturesUnordered::new(),
-        last_id: 0,
-    };
+    let mut session = Session::new(outgoing);
 
     let write = async {
         while let Some(Queued {

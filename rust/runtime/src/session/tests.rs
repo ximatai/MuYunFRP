@@ -371,3 +371,58 @@ async fn blocked_writer_expires_after_local_open_timeout_and_reclaims_backlog() 
     })
     .await?
 }
+
+#[tokio::test]
+async fn reset_reaps_connected_dial_before_it_can_attach() -> Result<()> {
+    timeout(DEADLINE, async {
+        let target = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let address = target.local_addr()?;
+        let (outgoing, mut queue) = Outgoing::channel(RELAY_QUEUE, SEND_QUEUE);
+        let mut session = Session::new(outgoing);
+        let (connected, established) = tokio::sync::oneshot::channel();
+        let (release, hold) = tokio::sync::oneshot::channel();
+
+        // Use the production dial registration, timeout and abort handle.
+        // The connect future holds the real socket until the result is released.
+        session.dial(1, async move {
+            let socket = TcpStream::connect(address).await?;
+            connected.send(()).expect("dial observer was dropped");
+            hold.await.map_err(io::Error::other)?;
+            Ok(socket)
+        })?;
+        let mut accepted = tokio::select! {
+            _ = session.work.next() => panic!("dial completed before release"),
+            accepted = async {
+                established.await?;
+                Ok::<_, crate::Error>(target.accept().await?.0)
+            } => accepted?,
+        };
+        assert!(!release.is_closed());
+        assert!(matches!(session.streams[&1].phase, Phase::Dialing));
+        assert!(queue.is_empty());
+
+        session.receive(1, Frame::Reset, &Side::Agent(address))?;
+        let (id, completion) = session.work.next().await.expect("missing aborted dial");
+        assert_eq!(id, 1);
+        assert!(completion.is_none());
+        session.complete(id, completion)?;
+        assert!(release.is_closed());
+        assert!(session.streams.is_empty());
+        assert!(session.work.is_empty());
+        assert!(queue.is_empty(), "cancelled dial queued an open response");
+        expect_closed(&mut accepted).await?;
+
+        // Admission remains usable. The successor goes through the normal
+        // Open frame path, connects to the same listener and reports success.
+        session.receive(2, Frame::Open, &Side::Agent(address))?;
+        let (id, completion) = session.work.next().await.expect("missing successor dial");
+        session.complete(id, completion)?;
+        let Message::Binary(bytes) = queue.try_recv()?.message else {
+            panic!("expected a binary open response");
+        };
+        assert!(matches!(Frame::decode(bytes)?, (2, Frame::Opened)));
+        assert!(matches!(session.streams[&2].phase, Phase::Active(_)));
+        Ok(())
+    })
+    .await?
+}
