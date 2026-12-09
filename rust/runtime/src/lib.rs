@@ -1,26 +1,31 @@
 //! Loopback-only Server and Agent entry points for the experimental tunnel.
 
+mod agent;
 mod flow;
 mod session;
+#[cfg(test)]
+mod test_support;
 
 use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures_util::{SinkExt, Stream, StreamExt};
 use muyun_frp_protocol::{AUTHENTICATED, BAD_TOKEN, BAD_VERSION, HELLO, MAX_MESSAGE, MAX_TOKEN};
 use subtle::ConstantTimeEq;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
-use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
-use tokio_tungstenite::{WebSocketStream, accept_async_with_config, client_async_with_config};
+use tokio_tungstenite::{WebSocketStream, accept_async_with_config};
 
+pub use agent::agent;
 use session::{Outgoing, Side};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -86,7 +91,7 @@ where
             _ => return Err("expected a binary WebSocket message".into()),
         }
     }
-    Err("WebSocket closed".into())
+    Err(io::Error::new(io::ErrorKind::UnexpectedEof, "WebSocket closed").into())
 }
 
 async fn accept_authenticated(
@@ -172,66 +177,4 @@ async fn reject_connections(listener: &TcpListener) -> std::io::Result<()> {
     loop {
         drop(listener.accept().await?);
     }
-}
-
-pub async fn agent(args: impl Iterator<Item = OsString>) -> Result<()> {
-    let [server_address, tls_name, target, ca]: [_; 4] = args
-        .collect::<Vec<_>>()
-        .try_into()
-        .map_err(|_| "usage: muyun-frp-agent <server-address> <tls-name> <tcp-target> <ca-pem>")?;
-    let server_address = destination(&server_address, "Server address")?;
-    let target = destination(&target, "TCP target")?;
-    let tls_name = ServerName::try_from(tls_name.into_string().map_err(|_| "invalid TLS name")?)
-        .context("TLS name")?;
-    let token = token()?;
-    let mut roots = RootCertStore::empty();
-    for cert in CertificateDer::pem_file_iter(ca).context("open Agent CA file")? {
-        roots
-            .add(cert.context("read Agent CA file")?)
-            .context("add Agent CA")?;
-    }
-    if roots.is_empty() {
-        return Err("Agent CA file contains no certificates".into());
-    }
-    let config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-
-    let handshake = async {
-        let tcp = TcpStream::connect(server_address)
-            .await
-            .context("connect Server TCP")?;
-        tcp.set_nodelay(true).context("configure Server TCP")?;
-        let tls = TlsConnector::from(Arc::new(config))
-            .connect(tls_name, tcp)
-            .await
-            .context("verify Server TLS")?;
-        let (mut ws, _) =
-            client_async_with_config(format!("wss://{server_address}/"), tls, Some(ws_config()))
-                .await
-                .context("WebSocket handshake")?;
-        let mut hello = BytesMut::with_capacity(HELLO.len() + token.as_encoded_bytes().len());
-        hello.extend_from_slice(HELLO);
-        hello.extend_from_slice(token.as_encoded_bytes());
-        ws.send(Message::Binary(hello.freeze()))
-            .await
-            .context("send Agent hello")?;
-        match next_binary(&mut ws)
-            .await
-            .context("Agent authentication")?
-            .as_ref()
-        {
-            AUTHENTICATED => Ok::<_, Error>(ws),
-            BAD_VERSION => Err("unsupported experimental protocol version".into()),
-            BAD_TOKEN => Err("Agent authentication rejected".into()),
-            _ => Err("unexpected Agent authentication response".into()),
-        }
-    };
-    let ws = timeout(DEADLINE, handshake)
-        .await
-        .context("Server handshake deadline")??;
-    eprintln!("Agent authenticated");
-    session::run(ws, Side::Agent(target))
-        .await
-        .context("Server session ended")
 }

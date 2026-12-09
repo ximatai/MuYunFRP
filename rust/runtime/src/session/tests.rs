@@ -4,17 +4,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
 use futures_util::task::AtomicWaker;
-use rcgen::CertifiedKey;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
-use tokio_rustls::rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
-use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
-use tokio_rustls::{TlsAcceptor, TlsConnector, client, server};
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::{client, server};
 use tokio_tungstenite::{accept_async_with_config, client_async_with_config};
 
 use super::*;
-use crate::{next_binary, ws_config};
+use crate::{next_binary, test_support::tls_pair, ws_config};
 
 #[derive(Default)]
 struct WriteGate {
@@ -81,25 +79,6 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for GatedWrite<T> {
 
 type Peer = WebSocketStream<client::TlsStream<DuplexStream>>;
 type Transport = WebSocketStream<GatedWrite<server::TlsStream<DuplexStream>>>;
-
-fn tls_pair() -> Result<(TlsConnector, TlsAcceptor)> {
-    let CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
-    let key = PrivatePkcs8KeyDer::from(signing_key.serialize_der());
-    let mut roots = RootCertStore::empty();
-    roots.add(cert.der().clone())?;
-    let connector = TlsConnector::from(Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    ));
-    let acceptor = TlsAcceptor::from(Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert.der().clone()], key.into())?,
-    ));
-    Ok((connector, acceptor))
-}
 
 async fn wss_pair() -> Result<(Peer, Transport, Arc<WriteGate>)> {
     let (connector, acceptor) = tls_pair()?;

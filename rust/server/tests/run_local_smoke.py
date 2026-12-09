@@ -67,8 +67,8 @@ class Process:
             self.lines.put(line)
         self.lines.put(None)
 
-    def expect(self, prefix):
-        deadline = monotonic() + TIMEOUT
+    def expect(self, prefix, timeout=TIMEOUT):
+        deadline = monotonic() + timeout
         while True:
             try:
                 line = self.lines.get(timeout=max(0, deadline - monotonic()))
