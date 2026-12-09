@@ -25,6 +25,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{WebSocketStream, accept_async_with_config, client_async_with_config};
 
+#[path = "support/dynamic_streams.rs"]
+mod dynamic_streams;
 #[path = "support/transport_comparison.rs"]
 mod transport_comparison;
 
@@ -47,6 +49,7 @@ struct Backlog {
     bytes: [[usize; STREAMS]; ENDPOINTS],
     peak_stream_bytes: [[usize; STREAMS]; ENDPOINTS],
     peak_tunnel_bytes: usize,
+    rejected_opens: usize,
 }
 
 impl Backlog {
@@ -113,6 +116,12 @@ enum Delivery {
     Fin,
 }
 
+#[derive(Clone, Copy)]
+struct StreamId {
+    wire: u8,
+    slot: usize,
+}
+
 struct Dispatch {
     deliveries: mpsc::Sender<Delivery>,
     receipts: mpsc::Sender<()>,
@@ -128,21 +137,47 @@ fn dispatch(
         && let [id, kind, body @ ..] = frame.as_ref()
         && let Some(Some(stream)) = streams.get(usize::from(*id))
     {
-        // A stalled target may consume its own queue capacity. The tunnel reader
-        // never waits for space in an individual TCP stream's queue.
-        match *kind {
-            b'D' if !body.is_empty() && body.len() <= CHUNK_BYTES => {
-                let id = usize::from(*id);
-                stream.deliveries.try_send(Delivery::Data(message))?;
-                stats.send_modify(|stats| stats.received_frames[incoming_direction][id] += 1);
-            }
-            b'F' if body.is_empty() => stream.deliveries.try_send(Delivery::Fin)?,
-            b'A' if body.is_empty() => stream.receipts.try_send(())?,
-            _ => return Err("invalid experimental frame".into()),
-        }
-        return Ok(());
+        let (slot, kind, body_len) = (usize::from(*id), *kind, body.len());
+        return stream.deliver(message, slot, kind, body_len, stats, incoming_direction);
     }
     Err("invalid experimental message".into())
+}
+
+impl Dispatch {
+    fn channel() -> (Self, FlowChannels) {
+        let (deliveries, incoming) = mpsc::channel(WINDOW_FRAMES + 1);
+        let (receipts, acks) = mpsc::channel(WINDOW_FRAMES);
+        (
+            Self {
+                deliveries,
+                receipts,
+            },
+            FlowChannels { incoming, acks },
+        )
+    }
+
+    fn deliver(
+        &self,
+        message: Message,
+        slot: usize,
+        kind: u8,
+        body_len: usize,
+        stats: &watch::Sender<Backlog>,
+        incoming_direction: usize,
+    ) -> Result {
+        // A stalled TCP destination only consumes its own queue capacity.
+        // The tunnel reader never waits for an individual stream's writer.
+        match kind {
+            b'D' if (1..=CHUNK_BYTES).contains(&body_len) => {
+                self.deliveries.try_send(Delivery::Data(message))?;
+                stats.send_modify(|stats| stats.received_frames[incoming_direction][slot] += 1);
+            }
+            b'F' if body_len == 0 => self.deliveries.try_send(Delivery::Fin)?,
+            b'A' if body_len == 0 => self.receipts.try_send(())?,
+            _ => return Err("invalid experimental frame".into()),
+        }
+        Ok(())
+    }
 }
 
 async fn tcp_source(
@@ -151,7 +186,7 @@ async fn tcp_source(
     mut receipts: mpsc::Receiver<()>,
     stats: &watch::Sender<Backlog>,
     direction: usize,
-    stream: u8,
+    stream: StreamId,
 ) -> Result {
     let mut buf = [0; CHUNK_BYTES];
     let mut window = VecDeque::with_capacity(WINDOW_FRAMES);
@@ -162,10 +197,10 @@ async fn tcp_source(
                 let bytes = bytes?;
                 if bytes == 0 {
                     eof = true;
-                    outgoing.send(control_frame(stream, b'F')).await?;
+                    outgoing.send(control_frame(stream.wire, b'F')).await?;
                 } else {
-                    window.push_back(InFlight::new(stats, direction, usize::from(stream), bytes));
-                    outgoing.send(data_frame(stream, &buf[..bytes])).await?;
+                    window.push_back(InFlight::new(stats, direction, stream.slot, bytes));
+                    outgoing.send(data_frame(stream.wire, &buf[..bytes])).await?;
                 }
             }
             receipt = receipts.recv(), if !window.is_empty() => {
@@ -213,6 +248,29 @@ struct Flow {
     gate: Option<WriteGate>,
 }
 
+struct FlowChannels {
+    incoming: mpsc::Receiver<Delivery>,
+    acks: mpsc::Receiver<()>,
+}
+
+impl FlowChannels {
+    async fn run(
+        self,
+        Flow { mut tcp, gate }: Flow,
+        outgoing: &mpsc::Sender<Message>,
+        stats: &watch::Sender<Backlog>,
+        direction: usize,
+        stream: StreamId,
+    ) -> Result {
+        let (read, write) = tcp.split();
+        tokio::try_join!(
+            tcp_source(read, outgoing, self.acks, stats, direction, stream),
+            tcp_sink(write, outgoing, self.incoming, gate, stream.wire),
+        )?;
+        Ok(())
+    }
+}
+
 async fn relay<T: AsyncRead + AsyncWrite + Unpin>(
     ws: WebSocketStream<T>,
     flows: [Option<Flow>; STREAMS],
@@ -229,24 +287,14 @@ async fn relay<T: AsyncRead + AsyncWrite + Unpin>(
         .into_iter()
         .enumerate()
         .filter_map(|(id, flow)| {
-            let Flow { mut tcp, gate } = flow?;
-            let (deliveries, incoming) = mpsc::channel(WINDOW_FRAMES + 1);
-            let (receipts, acks) = mpsc::channel(WINDOW_FRAMES);
-            streams[id] = Some(Dispatch {
-                deliveries,
-                receipts,
-            });
-            let outgoing = &outgoing;
-            let stats = &stats;
-            let id = u8::try_from(id).expect("experimental stream ID must fit in one byte");
-            Some(async move {
-                let (read, write) = tcp.split();
-                tokio::try_join!(
-                    tcp_source(read, outgoing, acks, stats, direction, id),
-                    tcp_sink(write, outgoing, incoming, gate, id),
-                )?;
-                Ok::<(), Box<dyn Error + Send + Sync>>(())
-            })
+            let flow = flow?;
+            let (dispatch, channels) = Dispatch::channel();
+            streams[id] = Some(dispatch);
+            let stream = StreamId {
+                wire: u8::try_from(id).expect("experimental stream ID must fit in one byte"),
+                slot: id,
+            };
+            Some(channels.run(flow, &outgoing, &stats, direction, stream))
         })
         .collect::<Vec<_>>();
     let flows = async {

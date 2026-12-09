@@ -17,9 +17,9 @@ const SAMPLES: usize = 200;
 const WARMUP_ROUNDS: usize = 10;
 const LOCAL_TAIL_BUDGET: Duration = Duration::from_millis(10);
 
-type Wss = WebSocketStream<TlsStream<TcpStream>>;
+pub(super) type Wss = WebSocketStream<TlsStream<TcpStream>>;
 
-struct TlsLab {
+pub(super) struct TlsLab {
     client: TlsConnector,
     server: TlsAcceptor,
 }
@@ -53,7 +53,7 @@ impl OpenCost {
 }
 
 impl TlsLab {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         let CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
         let key = PrivatePkcs8KeyDer::from(signing_key.serialize_der());
@@ -71,6 +71,11 @@ impl TlsLab {
             client: TlsConnector::from(Arc::new(client)),
             server: TlsAcceptor::from(Arc::new(server)),
         })
+    }
+
+    pub(super) async fn pair(&self) -> Result<[Wss; ENDPOINTS]> {
+        let (ws, _, _) = self.connect().await?;
+        Ok(ws)
     }
 
     async fn connect(&self) -> Result<([Wss; ENDPOINTS], OpenCost, [SocketBuffers; ENDPOINTS])> {
