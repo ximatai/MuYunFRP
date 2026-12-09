@@ -100,6 +100,8 @@ cargo test --locked -p muyun-frp-server --test loopback_relay dynamic_streams --
 
 ### 原始目标对照
 
+下表记录本机开发版的阶段基线。后续多隧道与诊断进度见 [多隧道复盘](architecture.md#多隧道复盘)。
+
 | 目标 | 本阶段进度 | 后续验收 |
 | --- | --- | --- |
 | Agent 与 Server 之间的链路加密 | 本机 WSS、证书链和名称校验通过。 | 使用实际公网入口验证生产证书与反向代理配置。 |
