@@ -1,6 +1,6 @@
 # MuYunFRP Rust 开发入口
 
-Rust 版面向个人和可信环境部署，将内网 TCP 服务接到公网入口。开发分支以 Java 版 `d03f782` 为基线，Java 工程用于协议对照、回归和切换演练。当前 workspace 只有 Server、Agent 和协议库的构建骨架。
+Rust 版面向个人和可信环境部署，将内网 TCP 服务接到公网入口。开发分支从 Java 版 `d03f782` 起步，Java 工程用于业务行为对照和切换演练。Rust 版按自身需求设计配置和协议，旧格式兼容为可选项。当前 workspace 只有 Server、Agent 和协议库的构建骨架。
 
 ## 目录
 
@@ -33,4 +33,4 @@ cargo test --locked --workspace
 
 - [架构设计](docs/architecture.md)
 - [迁移与上线验收](docs/migration.md)
-- [Java 版协议基线](../docs/protocol.md)
+- [Java 版历史协议参考](../docs/protocol.md)
