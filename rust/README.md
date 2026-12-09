@@ -32,5 +32,6 @@ cargo test --locked --workspace
 4. **实际部署切换。** 用独立端口验证至少一条现有业务隧道，演练切换和回滚，再决定何时将 Rust 版作为默认版本。
 
 - [架构设计](docs/architecture.md)
+- [原生转发协议草案](docs/transport-proposal.md)
 - [迁移与上线验收](docs/migration.md)
 - [Java 版历史协议参考](../docs/protocol.md)
