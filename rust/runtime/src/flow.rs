@@ -106,12 +106,12 @@ impl Relay {
                     .expect("send window lives with relay");
                 let len = read.read(&mut buffer).await?;
                 if len == 0 {
-                    return outgoing.send(id, Frame::Fin).await;
+                    return outgoing.relay(id, Frame::Fin).await;
                 }
                 permit.forget();
                 self.send_window.outstanding.fetch_add(1, Ordering::Relaxed);
                 outgoing
-                    .send(id, Frame::Data(Bytes::copy_from_slice(&buffer[..len])))
+                    .relay(id, Frame::Data(Bytes::copy_from_slice(&buffer[..len])))
                     .await?;
             }
         };
@@ -121,7 +121,7 @@ impl Relay {
                     Incoming::Data(data, permit) => {
                         write.write_all(&data).await?;
                         drop(permit);
-                        outgoing.send(id, Frame::Credit).await?;
+                        outgoing.relay(id, Frame::Credit).await?;
                     }
                     Incoming::Fin => return write.shutdown().await,
                 }

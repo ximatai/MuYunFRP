@@ -5,7 +5,7 @@ use std::task::{Context, Poll};
 
 use futures_util::task::AtomicWaker;
 use rcgen::CertifiedKey;
-use tokio::io::{AsyncReadExt, DuplexStream, ReadBuf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_rustls::rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
@@ -26,6 +26,11 @@ struct WriteGate {
 impl WriteGate {
     fn block(&self) {
         self.blocked.store(true, Ordering::Relaxed);
+    }
+
+    fn unblock(&self) {
+        self.blocked.store(false, Ordering::Relaxed);
+        self.writer.wake();
     }
 
     fn poll(&self, cx: &mut Context<'_>) -> Poll<()> {
@@ -161,6 +166,207 @@ async fn saturated_control_queue_reclaims_live_sockets_before_write_deadline() -
         for mut socket in sockets {
             assert_eq!(socket.read(&mut [0]).await?, 0);
         }
+        Ok(())
+    })
+    .await?
+}
+
+const TEST_RELAY_SLOTS: usize = 2;
+const TEST_CONTROL_SLOTS: usize = 4;
+const TEST_QUEUE: usize = TEST_RELAY_SLOTS + TEST_CONTROL_SLOTS;
+
+struct ServerSession {
+    peer: Peer,
+    gate: Arc<WriteGate>,
+    task: JoinHandle<Result<()>>,
+    address: SocketAddr,
+    outgoing: Outgoing,
+}
+
+impl ServerSession {
+    async fn start() -> Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let address = listener.local_addr()?;
+        let (peer, runtime, gate) = wss_pair().await?;
+        let (outgoing, queue) = Outgoing::channel(TEST_RELAY_SLOTS, TEST_QUEUE);
+        let sender = outgoing.clone();
+        let task = tokio::spawn(async move {
+            run_with_queue(runtime, Side::Server(&listener), sender, queue).await
+        });
+        Ok(Self {
+            peer,
+            gate,
+            task,
+            address,
+            outgoing,
+        })
+    }
+
+    async fn open(&mut self, id: StreamId) -> Result<TcpStream> {
+        let client = TcpStream::connect(self.address).await?;
+        assert!(matches!(receive(&mut self.peer).await?, (actual, Frame::Open) if actual == id));
+        Ok(client)
+    }
+
+    async fn wait_for_spare_slots(&self, spare: usize) {
+        while self.outgoing.queue.capacity() > spare {
+            assert!(!self.task.is_finished());
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(self.outgoing.queue.capacity(), spare);
+    }
+
+    async fn fill_relay_slots(&self, client: &mut TcpStream, payload: &[u8]) -> Result<()> {
+        self.gate.block();
+        client.write_all(payload).await?;
+        client.shutdown().await?;
+        self.gate.waiting.notified().await;
+        self.wait_for_spare_slots(TEST_CONTROL_SLOTS).await;
+        assert_eq!(self.outgoing.relay_slots.available_permits(), 0);
+        Ok(())
+    }
+}
+
+async fn advance(by: Duration) {
+    // Keep the clock running during actual TCP I/O and jump only for deadlines.
+    tokio::time::pause();
+    tokio::time::advance(by).await;
+    tokio::time::resume();
+}
+
+async fn expect_closed(socket: &mut TcpStream) -> Result<()> {
+    match socket.read(&mut [0]).await {
+        Ok(0) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => Ok(()),
+        result => Err(format!("expected closed TCP socket, got {result:?}").into()),
+    }
+}
+
+#[tokio::test]
+async fn saturated_relay_queue_dispatches_control_and_preserves_order_on_recovery() -> Result<()> {
+    timeout(3 * DEADLINE, async {
+        let mut session = ServerSession::start().await?;
+        let mut healthy = session.open(1).await?;
+        send(&mut session.peer, 1, Frame::Opened).await?;
+        let mut cancelled = session.open(2).await?;
+        send(&mut session.peer, 2, Frame::Opened).await?;
+
+        // Prove the cancelled socket was already relaying.
+        let ready = bytes::Bytes::from_static(b"relay attached");
+        send(&mut session.peer, 2, Frame::Data(ready.clone())).await?;
+        let mut received = vec![0; ready.len()];
+        cancelled.read_exact(&mut received).await?;
+        assert_eq!(received, ready);
+        assert!(matches!(
+            receive(&mut session.peer).await?,
+            (2, Frame::Credit)
+        ));
+
+        let mut expired = session.open(3).await?;
+        advance(DEADLINE / 2).await;
+        let payload: Vec<_> = (0..3 * muyun_frp_protocol::MAX_DATA + 1)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        session.fill_relay_slots(&mut healthy, &payload).await?;
+
+        send(&mut session.peer, 2, Frame::Reset).await?;
+        expect_closed(&mut cancelled).await?;
+        let mut new_client = TcpStream::connect(session.address).await?;
+        session.wait_for_spare_slots(TEST_CONTROL_SLOTS - 1).await;
+        advance(DEADLINE / 2 + Duration::from_secs(1)).await;
+        expect_closed(&mut expired).await?;
+        session.wait_for_spare_slots(TEST_CONTROL_SLOTS - 2).await;
+
+        let response = bytes::Bytes::from_static(b"reverse traffic while WSS output was blocked");
+        send(&mut session.peer, 1, Frame::Data(response.clone())).await?;
+        send(&mut session.peer, 1, Frame::Fin).await?;
+        let mut received = vec![0; response.len()];
+        healthy.read_exact(&mut received).await?;
+        assert_eq!(received, response);
+        assert!(!session.task.is_finished());
+        tokio::select! {
+            biased;
+            frame = receive(&mut session.peer) => panic!("peer received while blocked: {frame:?}"),
+            _ = std::future::ready(()) => {}
+        }
+
+        session.gate.unblock();
+        let mut bytes = Vec::new();
+        let mut fin = false;
+        let mut opened = false;
+        let mut reset = false;
+        let mut credit = false;
+        while !(fin && opened && reset && credit) {
+            match receive(&mut session.peer).await? {
+                (1, Frame::Data(data)) if !fin => {
+                    bytes.extend_from_slice(&data);
+                    send(&mut session.peer, 1, Frame::Credit).await?;
+                }
+                (1, Frame::Fin) if !fin => {
+                    assert_eq!(bytes, payload);
+                    fin = true;
+                }
+                (1, Frame::Credit) if !credit => credit = true,
+                (4, Frame::Open) if !opened => {
+                    opened = true;
+                    send(&mut session.peer, 4, Frame::OpenFailed).await?;
+                }
+                (3, Frame::Reset) if opened && !reset => reset = true,
+                (id, frame) => panic!("unexpected frame after recovery: {id} {frame:?}"),
+            }
+        }
+        expect_closed(&mut healthy).await?;
+        expect_closed(&mut new_client).await?;
+        session.peer.close(None).await?;
+        assert_eq!(
+            session
+                .task
+                .await?
+                .expect_err("expected session close")
+                .to_string(),
+            "WebSocket closed",
+        );
+        assert_eq!(
+            session.outgoing.relay_slots.available_permits(),
+            TEST_RELAY_SLOTS
+        );
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn blocked_writer_expires_after_local_open_timeout_and_reclaims_backlog() -> Result<()> {
+    timeout(3 * DEADLINE, async {
+        let mut session = ServerSession::start().await?;
+        let mut active = session.open(1).await?;
+        send(&mut session.peer, 1, Frame::Opened).await?;
+        let mut expired = session.open(2).await?;
+        advance(DEADLINE / 2).await;
+        session
+            .fill_relay_slots(&mut active, &vec![0; 3 * muyun_frp_protocol::MAX_DATA + 1])
+            .await?;
+        let mut pending = TcpStream::connect(session.address).await?;
+        session.wait_for_spare_slots(TEST_CONTROL_SLOTS - 1).await;
+
+        advance(DEADLINE / 2 + Duration::from_secs(1)).await;
+        expect_closed(&mut expired).await?;
+        session.wait_for_spare_slots(TEST_CONTROL_SLOTS - 2).await;
+        assert!(!session.task.is_finished());
+
+        advance(DEADLINE / 2).await;
+        let error = session
+            .task
+            .await?
+            .expect_err("expected stalled session to fail");
+        assert_eq!(error.to_string(), "WebSocket write timed out");
+        assert!(session.outgoing.queue.is_closed());
+        assert_eq!(
+            session.outgoing.relay_slots.available_permits(),
+            TEST_RELAY_SLOTS
+        );
+        expect_closed(&mut active).await?;
+        expect_closed(&mut pending).await?;
         Ok(())
     })
     .await?
