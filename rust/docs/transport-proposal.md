@@ -56,3 +56,9 @@ cargo test --locked -p muyun-frp-server --test loopback_relay -- --nocapture --t
 cd rust
 cargo test --locked -p muyun-frp-server --test loopback_relay dynamic_streams -- --test-threads=1
 ```
+
+## 本机开发版评审复盘
+
+未参与实现的架构评审方和功能评审方先后核对候选 `2741aa2`，均通过本机开发版验收。独立功能评审从空构建目录运行真实 Server、Agent 和 README 示例，并验证错误 token、错误证书、版本不匹配、慢流并发、双向传输、两个方向的半关闭以及对端退出后的连接清理与重新接入。
+
+架构评审发现，共享 WSS 中控制消息与数据共用有界发送队列，队列满时可能延后开流计时器处理。下一轮应在真实运行时模拟发送背压，记录队列峰值，并验证拥塞期间的控制、超时和清理行为，同时保持单流内数据与 FIN 有序。原型已经覆盖拨号取得套接字后被取消，实际运行时仍需在同一临界点单独验收。公网、黑洞网络和高并发容量均留待独立验收。
