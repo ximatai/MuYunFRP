@@ -8,20 +8,18 @@ import os
 from pathlib import Path
 from queue import Queue
 import secrets
+import socket
 import subprocess
 import tempfile
-from threading import Event, Thread
+from threading import Thread
 
-from run_local_smoke import Process, TIMEOUT, make_certs
+from run_local_smoke import Process, TIMEOUT, accepted, assert_closed, make_certs
 from run_multi_tunnel import forward, port, ready, reserve, tunnel, TLS
 
 
 class Target(BaseHTTPRequestHandler):
     def do_GET(self):
         self.server.requests.put(self.path)
-        if self.path == "/stall":
-            self.server.finish.wait(timeout=TIMEOUT)
-            return
         if self.path == "/oversized":
             self.wfile.write(b"HTTP/1.0 200 " + b"x" * 1024 + b"\r\n")
             return
@@ -121,17 +119,34 @@ def check_diagnostics(bin_dir, directory):
         assert "Target: unverified" in query(3, "check", "alpha")
         report = query(1, "check", "alpha", "--http-path", "/health")
         assert "Agent: authenticated" in report and "Target: probe failed" in report
+        server.expect("Tunnel alpha: stream 1: Agent rejected target connection")
         forward(beta_tcp, beta_target, b"beta survives alpha dial failure")
 
+        with (socket.create_server(("127.0.0.1", alpha_target_port)) as stalled_target,
+              ThreadPoolExecutor(max_workers=1) as executor):
+            stalled_target.settimeout(TIMEOUT)
+            pending = executor.submit(query, 1, "check", "alpha", "--http-path", "/stall")
+            with accepted(stalled_target) as upstream:
+                with upstream.makefile("rb") as request:
+                    assert request.readline() == b"GET /stall HTTP/1.0\r\n"
+                    while (line := request.readline()) != b"\r\n":
+                        assert line, "probe closed before sending complete headers"
+                forward(beta_tcp, beta_target, b"beta forwards while alpha probe is waiting")
+                assert "Target: probe failed (timed out)" in pending.result(timeout=TIMEOUT)
+                assert_closed(upstream)
+                # The target never closes its write half. EOF alone could be a
+                # forwarded FIN. The Server's relay error also proves it reset
+                # the stream whose Agent socket just closed.
+                server.expect("Tunnel alpha: stream 2: TCP relay: ")
+                forward(alpha_tcp, stalled_target, b"alpha forwards after probe teardown")
+
         target = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", alpha_target_port), Target))
-        target.finish = Event()
         target.requests = Queue()
         target.synthetic_secret = target_secret
         worker = Thread(target=target.serve_forever, daemon=True)
         worker.start()
         stack.callback(worker.join, TIMEOUT)
         stack.callback(target.shutdown)
-        stack.callback(target.finish.set)
         for _ in range(3):
             assert "agent=online" in query(0, "status", "alpha")
             assert "Target: unverified" in query(3, "check", "alpha")
@@ -147,13 +162,6 @@ def check_diagnostics(bin_dir, directory):
         report = query(1, "check", "alpha", "--http-path", "/oversized")
         assert "invalid or oversized HTTP status line" in report
         assert target.requests.get(timeout=TIMEOUT) == "/oversized"
-
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            pending = executor.submit(query, 1, "check", "alpha", "--http-path", "/stall")
-            assert target.requests.get(timeout=TIMEOUT) == "/stall"
-            forward(beta_tcp, beta_target, b"beta forwards while alpha probe is waiting")
-            assert "Target: probe failed (timed out)" in pending.result(timeout=TIMEOUT)
-        target.finish.set()
 
         # A second launch must preserve the first Server's live socket.
         original = endpoint.stat()
@@ -207,7 +215,8 @@ def check_diagnostics(bin_dir, directory):
         assert "verify the Server is running" in query(2, "status")
 
     print("Live diagnostics distinguished bind failure, offline Agent, failed target, and healthy HTTP")
-    print("The other tunnel kept forwarding, and socket queries failed safely when disabled or stopped")
+    print("A timed-out probe released its target connection with the target write half held open")
+    print("Both tunnels forwarded during or after the probe, and disabled or stopped queries failed safely")
 
 
 if __name__ == "__main__":

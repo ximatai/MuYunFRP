@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpStream, UnixListener, UnixStream};
+use tokio::net::{TcpSocket, TcpStream, UnixListener, UnixStream};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use super::{Event, Listeners, Status};
@@ -227,7 +227,7 @@ async fn check(name: &str, status: &Status, path: Option<&str>) -> (u8, String) 
         return (1, report);
     };
     let deadline = Instant::now() + PROBE_LIMIT;
-    let Ok(Ok(stream)) = timeout_at(deadline, TcpStream::connect(tcp)).await else {
+    let Ok(Ok(stream)) = timeout_at(deadline, connect_probe(tcp)).await else {
         report.push_str("  Probe: could not connect to TCP entry\n  Target: unverified\n");
         return (1, report);
     };
@@ -259,6 +259,18 @@ fn valid_http_path(path: &str) -> bool {
         && path
             .bytes()
             .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'#' | b'\\'))
+}
+
+async fn connect_probe(tcp: SocketAddr) -> io::Result<TcpStream> {
+    let socket = if tcp.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    // Dropping a one-shot probe must make the relay reset the stream.
+    // A normal FIN would leave the target free to keep its write half open.
+    socket.set_zero_linger()?;
+    socket.connect(tcp).await
 }
 
 async fn probe(
