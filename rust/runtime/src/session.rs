@@ -5,17 +5,18 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures_util::future::{AbortHandle, Abortable, BoxFuture};
 use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt, StreamExt};
 use muyun_frp_protocol::{Frame, MAX_STREAMS, StreamId, WINDOW};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
-use tokio::time::{sleep, timeout};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
-use crate::{DEADLINE, Result, flow, next_binary};
+use crate::{DEADLINE, Result, flow};
 
 pub(crate) enum Side<'a> {
     Server(&'a TcpListener),
@@ -23,6 +24,7 @@ pub(crate) enum Side<'a> {
 }
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+const PING_INTERVAL: Duration = Duration::from_secs(20);
 // One FIFO preserves OPENED before DATA and DATA before FIN. Relay frames
 // cannot consume the whole FIFO, and dispatcher control sends never wait.
 const RELAY_QUEUE: usize = MAX_STREAMS * (2 * WINDOW + 1);
@@ -257,7 +259,54 @@ async fn accept(side: &Side<'_>) -> io::Result<TcpStream> {
 
 enum Event {
     Accepted(TcpStream),
-    Received(bytes::Bytes),
+    Received(Message),
+}
+
+struct Probe {
+    id: u64,
+    flushed: oneshot::Sender<Instant>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Pong {
+    id: u64,
+    received: Option<Instant>,
+}
+
+async fn heartbeat(probes: mpsc::Sender<Probe>, pong: &watch::Sender<Pong>) -> Result<()> {
+    let mut replies = pong.subscribe();
+    let mut next = Instant::now() + PING_INTERVAL;
+    for id in 1..=u64::MAX {
+        sleep_until(next).await;
+        // Arm before handing the Ping to the writer. A fast Pong may be
+        // read while the writer is still flushing the Ping.
+        pong.send_replace(Pong { id, received: None });
+        let (flushed, written) = oneshot::channel();
+        let write_deadline = next + DEADLINE;
+        let sent = timeout_at(write_deadline, async {
+            probes.send(Probe { id, flushed }).await.ok()?;
+            written.await.ok()
+        })
+        .await
+        .map_err(|_| "WebSocket Ping send timed out")?
+        .ok_or("WebSocket writer ended")?;
+        if sent > write_deadline {
+            return Err("WebSocket Ping send timed out".into());
+        }
+
+        let reply_deadline = sent + DEADLINE;
+        let reply = timeout_at(
+            reply_deadline,
+            replies.wait_for(|pong| pong.received.is_some()),
+        )
+        .await
+        .map_err(|_| "WebSocket Pong timed out")??;
+        if reply.received.expect("waited for a Pong timestamp") > reply_deadline {
+            return Err("WebSocket Pong timed out".into());
+        }
+        next = sent + PING_INTERVAL;
+    }
+    Err("WebSocket Ping IDs exhausted".into())
 }
 
 pub(crate) async fn run<T: AsyncRead + AsyncWrite + Unpin>(
@@ -276,19 +325,30 @@ async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<()> {
     let (mut writer, mut reader) = ws.split();
 
+    let (probes, mut pending_probe) = mpsc::channel::<Probe>(1);
+    let (pong, _) = watch::channel(Pong::default());
     let write = async {
-        while let Some(Queued {
-            message,
-            relay_slot,
-        }) = queue.recv().await
-        {
-            // The writer owns one in-flight message beyond the FIFO budget.
-            drop(relay_slot);
-            timeout(DEADLINE, writer.send(message))
-                .await
-                .map_err(|_| "WebSocket write timed out")??;
+        loop {
+            tokio::select! {
+                // A Ping can pass queued application frames, but never
+                // interrupts a write or changes the application FIFO order.
+                biased;
+                Some(probe) = pending_probe.recv() => {
+                    writer.send(Message::Ping(Bytes::copy_from_slice(&probe.id.to_be_bytes()))).await?;
+                    let _ = probe.flushed.send(Instant::now());
+                }
+                queued = queue.recv() => {
+                    let Some(Queued { message, relay_slot }) = queued else {
+                        return Ok::<_, crate::Error>(());
+                    };
+                    // The writer owns one in-flight message beyond the FIFO budget.
+                    drop(relay_slot);
+                    timeout(DEADLINE, writer.send(message))
+                        .await
+                        .map_err(|_| "WebSocket write timed out")??;
+                }
+            }
         }
-        Ok::<_, crate::Error>(())
     };
     let dispatch = async {
         loop {
@@ -297,25 +357,40 @@ async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                 biased;
                 Some((id, completion)) = session.work.next() => session.complete(id, completion)?,
                 event = async {
-                    tokio::select! {
+                    let event: Result<Event> = tokio::select! {
                         tcp = accept(&side) => tcp.map(Event::Accepted).map_err(Into::into),
-                        message = next_binary(&mut reader) => message.map(Event::Received),
-                    }
+                        message = reader.next() => Ok(Event::Received(message.transpose()?.ok_or("WebSocket closed")?)),
+                    };
+                    event
                 } => match event? {
                     Event::Accepted(tcp) => session.open(tcp)?,
-                    Event::Received(message) => {
+                    Event::Received(Message::Binary(message)) => {
                         let (id, frame) = Frame::decode(message)?;
                         session.receive(id, frame, &side)?;
                     }
+                    Event::Received(Message::Pong(payload)) => {
+                        pong.send_if_modified(|pong| {
+                            if pong.id != 0 && pong.received.is_none() && payload[..] == pong.id.to_be_bytes() {
+                                pong.received = Some(Instant::now());
+                                return true;
+                            }
+                            false
+                        });
+                    }
+                    // Tungstenite queues and flushes the matching Pong while reading.
+                    Event::Received(Message::Ping(_)) => {}
+                    Event::Received(Message::Close(_)) => return Err("WebSocket closed".into()),
+                    Event::Received(_) => return Err("expected a binary WebSocket message".into()),
                 }
             }
         }
     };
     // The dispatcher owns all TCP sockets and dial/relay futures. Returning
-    // from either branch drops the entire session, including in-progress dials.
+    // from any branch drops the entire session, including in-progress dials.
     tokio::select! {
         result = write => result,
         result = dispatch => result,
+        result = heartbeat(probes, &pong) => result,
     }
 }
 

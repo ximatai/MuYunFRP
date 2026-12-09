@@ -14,7 +14,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector, client, server};
 use tokio_tungstenite::{accept_async_with_config, client_async_with_config};
 
 use super::*;
-use crate::ws_config;
+use crate::{next_binary, ws_config};
 
 #[derive(Default)]
 struct WriteGate {
@@ -82,7 +82,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for GatedWrite<T> {
 type Peer = WebSocketStream<client::TlsStream<DuplexStream>>;
 type Transport = WebSocketStream<GatedWrite<server::TlsStream<DuplexStream>>>;
 
-async fn wss_pair() -> Result<(Peer, Transport, Arc<WriteGate>)> {
+fn tls_pair() -> Result<(TlsConnector, TlsAcceptor)> {
     let CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
     let key = PrivatePkcs8KeyDer::from(signing_key.serialize_der());
@@ -98,6 +98,11 @@ async fn wss_pair() -> Result<(Peer, Transport, Arc<WriteGate>)> {
             .with_no_client_auth()
             .with_single_cert(vec![cert.der().clone()], key.into())?,
     ));
+    Ok((connector, acceptor))
+}
+
+async fn wss_pair() -> Result<(Peer, Transport, Arc<WriteGate>)> {
+    let (connector, acceptor) = tls_pair()?;
     let gate = Arc::new(WriteGate::default());
     let (peer, runtime) = tokio::io::duplex(64 * 1024);
     let (peer, runtime) = tokio::try_join!(
@@ -501,6 +506,151 @@ async fn websocket_close_reaps_connected_dial_before_next_session_reuses_id() ->
             fresh.await?.expect_err("expected WSS close").to_string(),
             "WebSocket closed"
         );
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(start_paused = true)]
+async fn heartbeat_send_deadline_includes_wait_for_writer() -> Result<()> {
+    let (probes, mut queue) = mpsc::channel(1);
+    let (pong, _) = watch::channel(Pong::default());
+    let heartbeat = heartbeat(probes, &pong);
+    tokio::pin!(heartbeat);
+
+    // Leave the probe queued until its send deadline.
+    tokio::select! {
+        result = &mut heartbeat => panic!("unexpected heartbeat result: {result:?}"),
+        _ = sleep(PING_INTERVAL + DEADLINE - Duration::from_millis(2)) => {}
+    }
+    let probe = queue.try_recv().expect("missing Ping request");
+    assert_eq!(probe.id, 1);
+    let error = heartbeat.await.expect_err("unflushed Ping must expire");
+    assert_eq!(error.to_string(), "WebSocket Ping send timed out");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_matching_pong_satisfies_probe() -> Result<()> {
+    let target = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let (mut peer, _, task) = agent_session(&target).await?;
+    let ping = peer.next().await.transpose()?.expect("missing first Ping");
+    assert_eq!(
+        ping,
+        Message::Ping(Bytes::copy_from_slice(&1u64.to_be_bytes()))
+    );
+    peer.flush().await?; // Tungstenite sends the first matching Pong.
+
+    let ping = peer.next().await.transpose()?.expect("missing second Ping");
+    assert_eq!(
+        ping,
+        Message::Ping(Bytes::copy_from_slice(&2u64.to_be_bytes()))
+    );
+    // Sending a custom Pong before flushing replaces Tungstenite's queued Pong.
+    peer.send(Message::Pong(Bytes::copy_from_slice(&1u64.to_be_bytes())))
+        .await?;
+    sleep(DEADLINE - Duration::from_millis(1)).await;
+    assert!(!task.is_finished());
+    let error = task.await?.expect_err("stale Pong must not satisfy probe");
+    assert_eq!(error.to_string(), "WebSocket Pong timed out");
+    Ok(())
+}
+
+async fn send_tcp(source: &mut TcpStream, destination: &mut TcpStream) -> Result<()> {
+    source.write_all(b"still forwarding").await?;
+    let mut buf = [0; b"still forwarding".len()];
+    destination.read_exact(&mut buf).await?;
+    assert_eq!(&buf, b"still forwarding");
+    Ok(())
+}
+
+async fn round_trip(client: &mut TcpStream, target: &mut TcpStream) -> Result<()> {
+    send_tcp(client, target).await?;
+    send_tcp(target, client).await
+}
+
+#[tokio::test]
+async fn quiet_tcp_proxy_partition_reaps_both_sessions_and_their_streams() -> Result<()> {
+    timeout(6 * PING_INTERVAL, async {
+        let wss = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let tcp = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let target = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let proxy = TcpListener::bind(("127.0.0.1", 0)).await?;
+
+        let (silence, partition) = oneshot::channel();
+        let (silenced, confirmed) = oneshot::channel();
+        let (release, hold) = oneshot::channel();
+        let wss_address = wss.local_addr()?;
+        let proxy_address = proxy.local_addr()?;
+        let proxy = tokio::spawn(async move {
+            let (mut inbound, _) = proxy.accept().await?;
+            let mut outbound = TcpStream::connect(wss_address).await?;
+            tokio::select! {
+                result = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {
+                    panic!("proxy transport ended early: {result:?}");
+                }
+                result = partition => result?,
+            }
+            silenced.send(()).expect("partition observer dropped");
+            // Both proxy sockets stay open without forwarding any bytes or FIN/RST.
+            hold.await?;
+            drop((inbound, outbound));
+            Ok::<_, crate::Error>(())
+        });
+        let (connector, acceptor) = tls_pair()?;
+        let connect = async {
+            let socket = TcpStream::connect(proxy_address).await?;
+            let tls = connector
+                .connect(ServerName::try_from("localhost")?, socket)
+                .await?;
+            let (ws, _) =
+                client_async_with_config("wss://localhost/", tls, Some(ws_config())).await?;
+            Ok::<_, crate::Error>(ws)
+        };
+        let accept = async {
+            let tls = acceptor.accept(wss.accept().await?.0).await?;
+            Ok::<_, crate::Error>(accept_async_with_config(tls, Some(ws_config())).await?)
+        };
+        let (agent_ws, server_ws) = tokio::try_join!(connect, accept)?;
+        let address = tcp.local_addr()?;
+        let agent_task = tokio::spawn(run(agent_ws, Side::Agent(target.local_addr()?)));
+        let server_task = tokio::spawn(async move { run(server_ws, Side::Server(&tcp)).await });
+
+        let mut client = TcpStream::connect(address).await?;
+        let mut upstream = target.accept().await?.0;
+        // Confirm OPENED reached Server before advancing the open timer.
+        round_trip(&mut client, &mut upstream).await?;
+        // Run multiple heartbeat cycles with the business stream idle.
+        for _ in 0..3 {
+            advance(PING_INTERVAL + Duration::from_millis(100)).await;
+            round_trip(&mut client, &mut upstream).await?;
+        }
+        let mut flowing = TcpStream::connect(address).await?;
+        let mut flowing_target = target.accept().await?.0;
+        round_trip(&mut flowing, &mut flowing_target).await?;
+
+        silence.send(()).expect("partition task ended");
+        confirmed.await?;
+        advance(PING_INTERVAL).await;
+        // Leave a small margin around TLS writes and Tokio's timer granularity.
+        advance(DEADLINE / 2).await;
+        assert!(!server_task.is_finished());
+        assert!(!agent_task.is_finished());
+        advance(DEADLINE).await;
+        for task in [server_task, agent_task] {
+            let error = task.await?.expect_err("quiet partition must end session");
+            assert_eq!(error.to_string(), "WebSocket Pong timed out");
+        }
+        for socket in [
+            &mut client,
+            &mut upstream,
+            &mut flowing,
+            &mut flowing_target,
+        ] {
+            expect_closed(socket).await?;
+        }
+        release.send(()).expect("proxy sockets closed too soon");
+        proxy.await??;
         Ok(())
     })
     .await?
