@@ -19,7 +19,7 @@ use muyun_frp_protocol::{MAX_MESSAGE, MAX_TOKEN};
 use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 
 pub use agent::agent;
-pub use server::server;
+pub use server::{server, server_command};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;

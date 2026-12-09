@@ -1,0 +1,296 @@
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::io;
+use std::net::SocketAddr;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpStream, UnixListener, UnixStream};
+use tokio::time::{Instant, timeout, timeout_at};
+
+use super::{Event, Listeners, Status};
+use crate::server::{USAGE, config::valid_name};
+use crate::{Context, Result};
+
+const TRANSACTION_LIMIT: Duration = Duration::from_secs(4);
+const QUERY_LIMIT: Duration = Duration::from_secs(6);
+const PROBE_LIMIT: Duration = Duration::from_secs(2);
+const MAX_PATH: usize = 1024;
+const MAX_COMMAND: u64 = (MAX_PATH + 80) as u64;
+const MAX_STATUS_LINE: u64 = 1024;
+
+pub(in crate::server) struct Endpoint(UnixListener);
+
+impl Endpoint {
+    pub fn bind(path: &Path) -> Result<Self> {
+        if path.as_os_str().as_encoded_bytes().contains(&0) {
+            return Err("diagnostics socket requires a filesystem path without NUL bytes".into());
+        }
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let metadata = parent
+            .metadata()
+            .context("inspect diagnostics socket directory")?;
+        if !metadata.is_dir() || metadata.uid() != uid() || metadata.mode() & 0o077 != 0 {
+            return Err(
+                "diagnostics socket requires an owner-only directory owned by Server user".into(),
+            );
+        }
+
+        // Binding never replaces an existing pathname. Leave the entry for
+        // the operator to remove after verifying that the Server has stopped.
+        let listener = UnixListener::bind(path).context(
+            "bind diagnostics socket (check for an existing path or use a shorter path)",
+        )?;
+        Ok(Self(listener))
+    }
+
+    pub async fn serve(self, statuses: &BTreeMap<&str, Status>) -> Result<()> {
+        loop {
+            let (stream, _) = self
+                .0
+                .accept()
+                .await
+                .context("accept diagnostics connection")?;
+            if peer_is_owner(&stream) {
+                // One transaction at a time bounds local work and opt-in probes.
+                let _ = timeout(TRANSACTION_LIMIT, respond(stream, statuses)).await;
+            }
+        }
+    }
+}
+
+fn uid() -> u32 {
+    // geteuid has no arguments and reports the effective local process owner.
+    unsafe { libc::geteuid() }
+}
+
+fn peer_is_owner(stream: &UnixStream) -> bool {
+    stream.peer_cred().is_ok_and(|peer| peer.uid() == uid())
+}
+
+pub(in crate::server) async fn query(args: &[OsString]) -> Result<u8> {
+    let (socket, request) = match args {
+        [command, flag, socket, rest @ ..] if flag == "--socket" => {
+            let fields = rest
+                .iter()
+                .map(|arg| arg.to_str())
+                .collect::<Option<Vec<_>>>();
+            match (command.to_str(), fields.as_deref()) {
+                (Some("status"), Some([])) => (socket, "status\n".into()),
+                (Some("status"), Some([name])) if valid_name(name) => {
+                    (socket, format!("status {name}\n"))
+                }
+                (Some("check"), Some([name])) if valid_name(name) => {
+                    (socket, format!("check {name}\n"))
+                }
+                (Some("check"), Some([name, "--http-path", path]))
+                    if valid_name(name) && valid_http_path(path) =>
+                {
+                    (socket, format!("check {name} {path}\n"))
+                }
+                (Some("check"), Some([_, "--http-path", _])) => {
+                    return Err(
+                        "invalid tunnel name or HTTP path; use an origin-form path such as /health"
+                            .into(),
+                    );
+                }
+                _ => return Err(USAGE.into()),
+            }
+        }
+        _ => return Err(USAGE.into()),
+    };
+    let (code, report) = timeout(QUERY_LIMIT, exchange(Path::new(socket), &request))
+        .await
+        .map_err(|_| "Server diagnostics unavailable: query timed out")?
+        .context("Server diagnostics unavailable (verify the Server is running with this socket enabled)")?;
+    print!("{report}");
+    Ok(code)
+}
+
+async fn exchange(path: &Path, request: &str) -> Result<(u8, String)> {
+    let mut stream = UnixStream::connect(path).await?;
+    if !peer_is_owner(&stream) {
+        return Err("diagnostics peer must run as the current user".into());
+    }
+    stream.write_all(request.as_bytes()).await?;
+    let code = stream.read_u8().await?;
+    let mut report = String::new();
+    stream.read_to_string(&mut report).await?;
+    if code > 3 || !report.ends_with('\n') {
+        return Err("invalid diagnostics response".into());
+    }
+    Ok((code, report))
+}
+
+async fn respond(mut stream: UnixStream, statuses: &BTreeMap<&str, Status>) -> io::Result<()> {
+    let mut request = String::new();
+    BufReader::new(&mut stream)
+        .take(MAX_COMMAND)
+        .read_line(&mut request)
+        .await?;
+    let mut fields = request.strip_suffix('\n').unwrap_or_default().split(' ');
+    let verb = fields.next();
+    let name = fields.next();
+    let path = fields.next();
+    let (code, report) = match (verb, name, path, fields.next()) {
+        (Some("status"), None, None, None) => {
+            let mut report = String::new();
+            for (name, status) in statuses {
+                writeln!(report, "{}", status_line(name, status)).unwrap();
+            }
+            (0, report)
+        }
+        (Some("status" | "check"), Some(name), path, None)
+            if valid_name(name) && path.is_none_or(valid_http_path) =>
+        {
+            match statuses.get(name) {
+                Some(status) if verb == Some("check") => check(name, status, path).await,
+                Some(status) if path.is_none() => (0, format!("{}\n", status_line(name, status))),
+                Some(_) => (2, "Invalid diagnostics request\n".into()),
+                None => (2, format!("Unknown tunnel: {name}\n")),
+            }
+        }
+        _ => (2, "Invalid diagnostics request\n".into()),
+    };
+    stream.write_u8(code).await?;
+    stream.write_all(report.as_bytes()).await?;
+    stream.shutdown().await
+}
+
+fn status_line(name: &str, status: &Status) -> String {
+    let (event, when) = *status.change.lock().unwrap();
+    let change = match event {
+        Event::Listening => "listening",
+        Event::StartupFailed => "startup_failed",
+        Event::Authenticated => "authenticated",
+        Event::Disconnected => "disconnected",
+        Event::Stopped => "listener_stopped",
+    };
+    let state = match (&status.listeners, event) {
+        (Listeners::Failed(reason), _) => {
+            format!("listeners=failed agent=offline reason={reason}")
+        }
+        (Listeners::Bound { agent, tcp, .. }, Event::Stopped) => {
+            format!("listeners=stopped agent_listen={agent} tcp_listen={tcp} agent=offline")
+        }
+        (Listeners::Bound { agent, tcp, .. }, _) => {
+            let online = if matches!(event, Event::Authenticated) {
+                "online"
+            } else {
+                "offline"
+            };
+            format!("listeners=ready agent_listen={agent} tcp_listen={tcp} agent={online}")
+        }
+    };
+    format!(
+        "{name}: {state} last_change={change} age_seconds={} target=unverified",
+        when.elapsed().as_secs()
+    )
+}
+
+async fn check(name: &str, status: &Status, path: Option<&str>) -> (u8, String) {
+    let (event, _) = *status.change.lock().unwrap();
+    let mut report = format!("{name}:\n");
+    let entry = match (&status.listeners, event) {
+        (Listeners::Failed(reason), _) => {
+            writeln!(report, "  Entry: startup failed ({reason})").unwrap();
+            None
+        }
+        (Listeners::Bound { .. }, Event::Stopped) => {
+            writeln!(report, "  Entry: listener stopped").unwrap();
+            None
+        }
+        (Listeners::Bound { tcp, listener, .. }, _) => {
+            writeln!(report, "  Entry: listening at {tcp}").unwrap();
+            Some((*tcp, listener))
+        }
+    };
+    let Some((tcp, listener)) = entry.filter(|_| matches!(event, Event::Authenticated)) else {
+        report.push_str("  Agent: offline\n  Target: unverified\n");
+        return (1, report);
+    };
+    report.push_str("  Agent: authenticated\n");
+    let Some(path) = path else {
+        report.push_str("  Target: unverified (use --http-path with a known-safe path)\n");
+        return (3, report);
+    };
+    // Keep the configured listener bound for the probe. If the tunnel stops,
+    // a different local process must not be able to receive the probe at this port.
+    let Some(_listener) = listener.upgrade() else {
+        report.push_str("  Target: unverified (TCP entry stopped)\n");
+        return (1, report);
+    };
+    let deadline = Instant::now() + PROBE_LIMIT;
+    let Ok(Ok(stream)) = timeout_at(deadline, TcpStream::connect(tcp)).await else {
+        report.push_str("  Probe: could not connect to TCP entry\n  Target: unverified\n");
+        return (1, report);
+    };
+    let code = match timeout_at(deadline, probe(stream, tcp, path)).await {
+        Ok(Ok(status @ 200..=299)) => {
+            writeln!(report, "  Target: HTTP {status} through tunnel").unwrap();
+            0
+        }
+        Ok(Ok(status)) => {
+            writeln!(report, "  Target: probe failed (HTTP {status})").unwrap();
+            1
+        }
+        Ok(Err(reason)) => {
+            writeln!(report, "  Target: probe failed ({reason})").unwrap();
+            1
+        }
+        Err(_) => {
+            report.push_str("  Target: probe failed (timed out)\n");
+            1
+        }
+    };
+    (code, report)
+}
+
+fn valid_http_path(path: &str) -> bool {
+    path.len() <= MAX_PATH
+        && path.starts_with('/')
+        && !path.starts_with("//")
+        && path
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'#' | b'\\'))
+}
+
+async fn probe(
+    mut stream: TcpStream,
+    tcp: SocketAddr,
+    path: &str,
+) -> std::result::Result<u16, &'static str> {
+    let request = format!("GET {path} HTTP/1.0\r\nHost: {tcp}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|_| "could not send HTTP request through tunnel")?;
+    let mut line = Vec::new();
+    BufReader::with_capacity(MAX_STATUS_LINE as usize, stream)
+        .take(MAX_STATUS_LINE)
+        .read_until(b'\n', &mut line)
+        .await
+        .map_err(|_| "no HTTP response; check Agent target and logs")?;
+    if line.is_empty() {
+        return Err("no HTTP response; check Agent target and logs");
+    }
+    let code = line
+        .strip_suffix(b"\r\n")
+        .and_then(|line| {
+            line.strip_prefix(b"HTTP/1.0 ")
+                .or_else(|| line.strip_prefix(b"HTTP/1.1 "))
+        })
+        .and_then(|line| {
+            let (digits, _) = line.split_at_checked(3)?;
+            (line.get(3) == Some(&b' ') && digits.iter().all(u8::is_ascii_digit))
+                .then(|| std::str::from_utf8(digits).unwrap().parse::<u16>().unwrap())
+        });
+    code.filter(|code| (100..=599).contains(code))
+        .ok_or("invalid or oversized HTTP status line")
+}

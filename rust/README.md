@@ -124,6 +124,52 @@ MUYUN_FRP_TOKEN="$(cat "$config_dir/beta.token")" target/debug/muyun-frp-agent -
 - 地址或凭据无效、端口被占用等启动问题仅影响对应隧道。第二个监听绑定失败时立即关闭第一个监听。只要有一条隧道成功启动，Server 就继续运行。全部启动失败时返回非零退出码。
 - 修改配置或释放受占用的端口后，通过重启 Server 重新加载整份文件。重启会关闭现有连接，带 `--reconnect` 的 Agent 会重新连接，业务客户端需重新建立 TCP 连接。
 
+## 查询本机隧道状态
+
+在 `tunnels.toml` 的第一个 `[[tunnels]]` 之前加入以下设置。
+
+```toml
+diagnostics_socket = "admin/frp.sock"
+```
+
+在启动 Server 前建立 socket 目录。相对路径以 TOML 所在目录为基准，绝对路径也可用。使用较短的路径以符合系统的 Unix socket 路径长度限制。目录须由 Server 的运行用户拥有且仅该用户可访问。查询命令由同一个用户运行，只需 socket 路径。
+
+```sh
+mkdir -m 700 "$config_dir/admin"
+```
+
+用上一节的命令启动 Server。看到监听地址后，在同一目录执行查询。
+
+```sh
+target/debug/muyun-frp-server status --socket "$config_dir/admin/frp.sock"
+target/debug/muyun-frp-server status --socket "$config_dir/admin/frp.sock" alpha
+target/debug/muyun-frp-server check --socket "$config_dir/admin/frp.sock" alpha
+```
+
+`status` 显示当前监听状态和实际地址、已鉴权的 Agent 是否在线，以及上次状态变化距今的秒数。目标标记为未验证。至少有一条隧道在运行时，启动失败的条目仍可按名称查询。所有隧道均启动失败时 Server 退出。
+
+`check` 分别报告入口监听、Agent 会话和目标验证结果。监听与鉴权状态来自 Server 当前记录。确认目标支持明文 HTTP，并提供已知安全、可重复执行的健康检查路径后，可以用下面的命令验证业务路径。
+
+```sh
+target/debug/muyun-frp-server check --socket "$config_dir/admin/frp.sock" alpha --http-path /health
+```
+
+Server 通过该隧道实际监听的 TCP 入口发一次 HTTP GET，最多等待 2 秒，只取最多 1024 字节内的 HTTP 状态行。收到 2xx 表示这次请求通过隧道得到了对应响应。其他响应和超时会报告失败，重定向不会跟随。响应正文与其他目标数据不会出现在输出中。省略 `--http-path` 时只查询状态，目标标为未验证。普通 TCP 建连只能说明连接到了业务入口。
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | `status` 成功读取指定状态，或 `check` 收到 HTTP 2xx |
+| `1` | `check` 发现监听或 Agent 会话不可用，或 HTTP 探测失败 |
+| `2` | 参数无效、隧道名未知或诊断 socket 不可达 |
+| `3` | 监听与已鉴权的 Agent 均可用，目标未验证 |
+
+Server 启动时发现 socket 路径被占用会退出并保留已有路径。停止或崩溃后的旧 socket 无法响应查询。重启前确认旧 Server 已退出，再删除它留下的 socket。
+
+```sh
+rm "$config_dir/admin/frp.sock"
+target/debug/muyun-frp-server --config "$config_dir/tunnels.toml"
+```
+
 ## 自动验收
 
 在 `rust/` 下执行。Smoke 脚本使用系统分配的端口，在临时目录生成证书及合成数据，启动 Cargo 实际构建的两个二进制。
@@ -136,6 +182,7 @@ cargo build --locked --workspace
 python3 server/tests/run_local_smoke.py
 python3 -B server/tests/run_session_recovery.py
 python3 -B server/tests/run_multi_tunnel.py
+python3 -B server/tests/run_tunnel_diagnostics.py
 ```
 
 脚本断言错误 token、未知 CA 和错误证书名称会被拒绝，第二个 Agent 无法加入已占用的会话。它验证目标拨号失败后可以继续开流，检查 32 条并发流的接纳上限，并在第三条流因目标停读而积压时验证另外两条流的完整请求、响应和 TCP 半关闭。慢目标恢复后校验已发送的全部字节。两次进程终止分别验证 Server 关闭业务客户端连接和 Agent 关闭目标连接。Runtime 测试还用可控时钟及回环代理验证空闲探测、错误 Pong、写入期限和无 FIN/RST 的双向阻断。
@@ -143,6 +190,8 @@ python3 -B server/tests/run_multi_tunnel.py
 重连脚本使用实际二进制及本地 TCP 代理，验证 Agent 先启动、退避至上限后连上后启动的 Server。代理在保持 TCP 套接字打开的同时暂停双向转发，脚本确认两端关闭旧流，随后恢复代理并用同一个 Agent 进程完成新的转发。脚本也验证了传输直接关闭后的恢复。
 
 多隧道脚本使用同一个 Server 和两个 Agent，验证凭据隔离、两条独立转发路径、拨号失败和 Agent 断开时的隔离，以及同一配置重启。它还覆盖重复名称、监听与凭据冲突、外部占用端口时释放已绑定的监听，以及解析失败时不输出 token。
+
+本机诊断脚本验证入口启动失败、Agent 离线、目标不可用与 HTTP 探测成功的区别。它检查鉴权和断线后的状态、诊断期间另一条隧道的转发、退出码、凭据与响应脱敏，以及 Server 停止后查询失败。
 
 Nginx 试点验收另需 `nginx` 和 `curl`。脚本把 [Nginx 示例](docs/nginx-pilot.conf) 渲染到临时目录内，用回环端口检查 Agent 来源准入、两段 TLS、域名和 Upgrade、HTTPS 双向转发、目标拨号失败，以及经 Nginx 502 自动重连。
 
@@ -159,7 +208,7 @@ python3 -B server/tests/run_nginx_pilot.py
 - 拨号或 TCP 转发失败时关闭对应流。如果发送队列已满且需要新入队的控制消息，会话立即结束。WSS 单条消息发送及 flush 在 10 秒内未完成，或检测到传输中断时，也结束会话并释放其队列、TCP 套接字和待完成的拨号。
 - 鉴权后两端都使用标准 WebSocket Ping/Pong 检测半开连接。首次 Ping 在会话启动 20 秒后调度，此后从上一条 Ping 写入并 flush 完成起间隔 20 秒。到调度时间起 10 秒内须完成 Ping 写入及 flush，写入完成后 10 秒内须收到载荷匹配的 Pong。Ping 使用单独的发送槽，在当前消息写完后优先发送，应用消息仍按 FIFO 顺序发送。任一探测期限超时会释放整个会话。该探测仅检查 WSS，业务 TCP 流的空闲和停读不影响探测。
 
-每条隧道连接单一 TCP 目标并允许一个活跃 Agent。隔离回环验证覆盖直连和 Nginx 双入口。多隧道配置在 Server 启动时加载，管理 API 和动态更新留待后续开发。真实公网多隧道接入、受控 RTT 和丢包、长期运行与高并发容量仍待验收。
+每条隧道连接单一 TCP 目标并允许一个活跃 Agent。隔离回环验证覆盖直连和 Nginx 双入口。多隧道配置在 Server 启动时加载，本机诊断通过可选的 Unix socket 提供。真实公网多隧道接入、受控 RTT 和丢包、长期运行与高并发容量仍待验收。
 
 ## 独立评审
 

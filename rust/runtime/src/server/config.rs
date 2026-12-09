@@ -14,6 +14,7 @@ use crate::{Context, Result, loopback};
 pub(super) struct Config {
     pub cert: PathBuf,
     pub key: PathBuf,
+    pub diagnostics_socket: Option<PathBuf>,
     pub tunnels: Vec<Tunnel>,
 }
 
@@ -60,7 +61,7 @@ impl Config {
     }
 }
 
-fn valid_name(name: &str) -> bool {
+pub(super) fn valid_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
             .bytes()

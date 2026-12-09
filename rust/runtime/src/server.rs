@@ -1,6 +1,7 @@
 mod config;
+mod diagnostics;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -57,20 +58,51 @@ async fn accept_authenticated(
     }
 }
 
-const USAGE: &str = "usage: muyun-frp-server <agent-listen> <tcp-listen> <cert-pem> <key-pem>\n       muyun-frp-server --config <file.toml>";
+const USAGE: &str = "usage: muyun-frp-server <agent-listen> <tcp-listen> <cert-pem> <key-pem>
+       muyun-frp-server --config <file.toml>
+       muyun-frp-server status --socket <path> [tunnel]
+       muyun-frp-server check --socket <path> <tunnel> [--http-path </path>]";
 
 pub async fn server(args: impl Iterator<Item = OsString>) -> Result<()> {
+    launch(&args.collect::<Vec<_>>()).await
+}
+
+pub async fn server_command(args: impl Iterator<Item = OsString>) -> u8 {
     let args = args.collect::<Vec<_>>();
-    match args.as_slice() {
+    if args
+        .first()
+        .is_some_and(|arg| arg == "status" || arg == "check")
+    {
+        return match diagnostics::query(&args).await {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("Server: {error}");
+                2
+            }
+        };
+    }
+    match launch(&args).await {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("Server: {error}");
+            1
+        }
+    }
+}
+
+async fn launch(args: &[OsString]) -> Result<()> {
+    match args {
         [flag, path] if flag == "--config" => configured(Path::new(path)).await,
-        [agent, tcp, cert, key] if agent != "--config" => {
+        [agent, tcp, cert, key]
+            if !matches!(agent.to_str(), Some("--config" | "status" | "check")) =>
+        {
             let agent = loopback(agent, "Agent listen address")?;
             let tcp = loopback(tcp, "TCP listen address")?;
             let token = token()?;
             let tls = load_tls(cert, key)?;
             Listeners::bind(agent, tcp)
                 .await?
-                .run(&tls, token.as_encoded_bytes(), "")
+                .run(&tls, token.as_encoded_bytes(), "", None)
                 .await
         }
         _ => Err(USAGE.into()),
@@ -99,6 +131,7 @@ async fn configured(path: &Path) -> Result<()> {
     for tunnel in &config.tunnels {
         *name_counts.entry(tunnel.name.as_str()).or_insert(0) += 1;
     }
+    let mut statuses = BTreeMap::new();
     let mut ready: Vec<ReadyTunnel<'_>> = Vec::new();
     for tunnel in &config.tunnels {
         let result = if name_counts[tunnel.name.as_str()] == 1 {
@@ -107,26 +140,70 @@ async fn configured(path: &Path) -> Result<()> {
             Err("duplicate tunnel name".into())
         };
         match result {
-            Ok(tunnel) => ready.push(tunnel),
-            Err(error) => eprintln!("Tunnel {}: startup failed: {error}", tunnel.name),
+            Ok(tunnel) => {
+                statuses.insert(
+                    tunnel.name,
+                    diagnostics::Status::listening(
+                        tunnel.listeners.agent_address,
+                        tunnel.listeners.tcp_address,
+                        &tunnel.listeners.tcp,
+                    ),
+                );
+                ready.push(tunnel);
+            }
+            Err(error) => {
+                eprintln!("Tunnel {}: startup failed: {error}", tunnel.name);
+                statuses.insert(
+                    tunnel.name.as_str(),
+                    diagnostics::Status::failed(error.to_string()),
+                );
+            }
         }
     }
     if ready.is_empty() {
         return Err("no configured tunnel started".into());
     }
 
+    let endpoint = config
+        .diagnostics_socket
+        .map(|path| diagnostics::Endpoint::bind(&directory.join(path)))
+        .transpose()?;
     let tls = &tls;
+    let statuses = &statuses;
     let mut active: FuturesUnordered<_> = ready
         .into_iter()
         .map(|tunnel| async move {
             let prefix = format!("Tunnel {}: ", tunnel.name);
-            if let Err(error) = tunnel.listeners.run(tls, &tunnel.token, &prefix).await {
+            let status = &statuses[tunnel.name];
+            let result = tunnel
+                .listeners
+                .run(tls, &tunnel.token, &prefix, Some(status))
+                .await;
+            status.stopped();
+            if let Err(error) = result {
                 eprintln!("{prefix}listener stopped: {error}");
             }
         })
         .collect();
-    while active.next().await.is_some() {}
-    Err("all configured tunnel listeners stopped".into())
+    let forwarding = async {
+        while active.next().await.is_some() {}
+        Err("all configured tunnel listeners stopped".into())
+    };
+    match endpoint {
+        Some(endpoint) => {
+            tokio::pin!(forwarding);
+            tokio::select! {
+                result = &mut forwarding => result,
+                result = endpoint.serve(statuses) => {
+                    if let Err(error) = result {
+                        eprintln!("Server diagnostics stopped: {error}");
+                    }
+                    forwarding.await
+                }
+            }
+        }
+        None => forwarding.await,
+    }
 }
 
 struct ReadyTunnel<'a> {
@@ -170,7 +247,7 @@ async fn start_tunnel<'a>(
 
 struct Listeners {
     agent: TcpListener,
-    tcp: TcpListener,
+    tcp: Arc<TcpListener>,
     agent_address: SocketAddr,
     tcp_address: SocketAddr,
 }
@@ -187,7 +264,7 @@ impl Listeners {
             agent_address: agent_listener.local_addr()?,
             tcp_address: tcp_listener.local_addr()?,
             agent: agent_listener,
-            tcp: tcp_listener,
+            tcp: Arc::new(tcp_listener),
         })
     }
 
@@ -195,7 +272,13 @@ impl Listeners {
         address == self.agent_address || address == self.tcp_address
     }
 
-    async fn run(self, tls: &TlsAcceptor, token: &[u8], log_prefix: &str) -> Result<()> {
+    async fn run(
+        self,
+        tls: &TlsAcceptor,
+        token: &[u8],
+        log_prefix: &str,
+        status: Option<&diagnostics::Status>,
+    ) -> Result<()> {
         let Self {
             agent,
             tcp,
@@ -210,11 +293,17 @@ impl Listeners {
                 result = accept_authenticated(&agent, tls, token, log_prefix) => result?,
                 result = reject_connections(&tcp) => return result.context("accept TCP without Agent"),
             };
+            if let Some(status) = status {
+                status.connected();
+            }
             eprintln!("{log_prefix}Agent authenticated");
             let result = tokio::select! {
                 result = session::run(ws, session::Side::Server(&tcp, log_prefix)) => result,
                 result = reject_connections(&agent) => return result.context("accept second Agent"),
             };
+            if let Some(status) = status {
+                status.disconnected();
+            }
             if let Err(error) = result {
                 eprintln!("{log_prefix}Agent session ended: {error}");
             }
