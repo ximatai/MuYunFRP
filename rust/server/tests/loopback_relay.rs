@@ -15,7 +15,7 @@ use std::io::{self, ErrorKind};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -24,6 +24,9 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{WebSocketStream, accept_async_with_config, client_async_with_config};
+
+#[path = "support/transport_comparison.rs"]
+mod transport_comparison;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -117,13 +120,13 @@ struct Dispatch {
 
 fn dispatch(
     message: Message,
-    streams: &[Dispatch; STREAMS],
+    streams: &[Option<Dispatch>; STREAMS],
     stats: &watch::Sender<Backlog>,
     incoming_direction: usize,
 ) -> Result {
     if let Message::Binary(frame) = &message
         && let [id, kind, body @ ..] = frame.as_ref()
-        && let Some(stream) = streams.get(usize::from(*id))
+        && let Some(Some(stream)) = streams.get(usize::from(*id))
     {
         // A stalled target may consume its own queue capacity. The tunnel reader
         // never waits for space in an individual TCP stream's queue.
@@ -205,43 +208,49 @@ async fn tcp_sink(
     Err("delivery channel closed".into())
 }
 
-async fn relay(
-    ws: WebSocketStream<TcpStream>,
-    tcp: [TcpStream; STREAMS],
-    gates: [Option<WriteGate>; STREAMS],
+struct Flow {
+    tcp: TcpStream,
+    gate: Option<WriteGate>,
+}
+
+async fn relay<T: AsyncRead + AsyncWrite + Unpin>(
+    ws: WebSocketStream<T>,
+    flows: [Option<Flow>; STREAMS],
     stats: watch::Sender<Backlog>,
     direction: usize,
     close: oneshot::Receiver<()>,
 ) -> Result {
     let (mut writer, mut reader) = ws.split();
-    // One direction's data and receipts for the opposite direction each
-    // contribute at most a window per stream. Allow one FIN per stream.
-    let (outgoing, mut send_queue) = mpsc::channel(STREAMS * (2 * WINDOW_FRAMES + 1));
-    let [(dispatch_a, a_in, a_ack), (dispatch_b, b_in, b_ack)] = std::array::from_fn(|_| {
-        let (deliveries, incoming) = mpsc::channel(WINDOW_FRAMES + 1);
-        let (receipts, acks) = mpsc::channel(WINDOW_FRAMES);
-        (
-            Dispatch {
+    // One window of data, one window of receipts, and one FIN per stream.
+    let active = flows.iter().flatten().count();
+    let (outgoing, mut send_queue) = mpsc::channel(active * (2 * WINDOW_FRAMES + 1));
+    let mut streams = std::array::from_fn(|_| None);
+    let flow_tasks = flows
+        .into_iter()
+        .enumerate()
+        .filter_map(|(id, flow)| {
+            let Flow { mut tcp, gate } = flow?;
+            let (deliveries, incoming) = mpsc::channel(WINDOW_FRAMES + 1);
+            let (receipts, acks) = mpsc::channel(WINDOW_FRAMES);
+            streams[id] = Some(Dispatch {
                 deliveries,
                 receipts,
-            },
-            incoming,
-            acks,
-        )
-    });
-    let streams = [dispatch_a, dispatch_b];
-
-    let [mut tcp_a, mut tcp_b] = tcp;
-    let [gate_a, gate_b] = gates;
-    let (a_read, a_write) = tcp_a.split();
-    let (b_read, b_write) = tcp_b.split();
+            });
+            let outgoing = &outgoing;
+            let stats = &stats;
+            let id = u8::try_from(id).expect("experimental stream ID must fit in one byte");
+            Some(async move {
+                let (read, write) = tcp.split();
+                tokio::try_join!(
+                    tcp_source(read, outgoing, acks, stats, direction, id),
+                    tcp_sink(write, outgoing, incoming, gate, id),
+                )?;
+                Ok::<(), Box<dyn Error + Send + Sync>>(())
+            })
+        })
+        .collect::<Vec<_>>();
     let flows = async {
-        tokio::try_join!(
-            tcp_source(a_read, &outgoing, a_ack, &stats, direction, 0),
-            tcp_sink(a_write, &outgoing, a_in, gate_a, 0),
-            tcp_source(b_read, &outgoing, b_ack, &stats, direction, 1),
-            tcp_sink(b_write, &outgoing, b_in, gate_b, 1),
-        )?;
+        futures_util::future::try_join_all(flow_tasks).await?;
         // Keep draining any queued FINs/receipts until the test closes the tunnel.
         pending::<Result>().await
     };
@@ -280,6 +289,12 @@ async fn relay(
     }
 }
 
+fn ws_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_frame_size(Some(CHUNK_BYTES + 2))
+        .max_message_size(Some(CHUNK_BYTES + 2))
+}
+
 async fn tcp_pair() -> Result<(TcpStream, TcpStream)> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let (client, (target, _)) = tokio::try_join!(
@@ -304,9 +319,7 @@ impl Tunnel {
     ) -> Result<Self> {
         let (client, server) = tcp_pair().await?;
         let request = format!("ws://{}/", server.local_addr()?);
-        let config = WebSocketConfig::default()
-            .max_frame_size(Some(CHUNK_BYTES + 2))
-            .max_message_size(Some(CHUNK_BYTES + 2));
+        let config = ws_config();
         let ((client, _), server) = tokio::try_join!(
             client_async_with_config(request, client, Some(config)),
             accept_async_with_config(server, Some(config)),
@@ -319,7 +332,9 @@ impl Tunnel {
             .zip(tcp.into_iter().zip(gates.into_iter().zip([stop_a, stop_b])))
             .enumerate()
         {
-            tasks.spawn(relay(ws, tcp, gates, stats.clone(), direction, stop));
+            let mut flows = tcp.into_iter().zip(gates);
+            let flows = std::array::from_fn(|_| flows.next().map(|(tcp, gate)| Flow { tcp, gate }));
+            tasks.spawn(relay(ws, flows, stats.clone(), direction, stop));
         }
         Ok(Self {
             tasks,
@@ -385,11 +400,20 @@ fn payload(bytes: usize, mut state: u32) -> Vec<u8> {
         .collect()
 }
 
-async fn exchange(mut client: TcpStream, mut target: TcpStream, seed: u32) -> Result {
+async fn exchange(client: TcpStream, target: TcpStream, seed: u32) -> Result {
     let request = payload(128 * 1024 + 37, seed);
     let response = payload(80 * 1024 + 13, seed + 1);
+    exchange_bytes(client, target, &request, &response).await
+}
+
+async fn exchange_bytes(
+    mut client: TcpStream,
+    mut target: TcpStream,
+    request: &[u8],
+    response: &[u8],
+) -> Result {
     let client = async {
-        client.write_all(&request).await?;
+        client.write_all(request).await?;
         client.shutdown().await?;
         let mut received = Vec::new();
         client.read_to_end(&mut received).await?;
@@ -400,7 +424,7 @@ async fn exchange(mut client: TcpStream, mut target: TcpStream, seed: u32) -> Re
         let mut received = Vec::new();
         target.read_to_end(&mut received).await?;
         assert_eq!(received, request);
-        target.write_all(&response).await?;
+        target.write_all(response).await?;
         target.shutdown().await
     };
     tokio::try_join!(client, target)?;
