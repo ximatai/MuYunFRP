@@ -38,6 +38,8 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Clone, Copy, Debug, Default)]
 struct Backlog {
     frames: [[usize; STREAMS]; ENDPOINTS],
+    // Cumulative DATA frames dispatched to the destination's TCP writer,
+    // indexed by the sending endpoint, like the outstanding counters.
     received_frames: [[usize; STREAMS]; ENDPOINTS],
     bytes: [[usize; STREAMS]; ENDPOINTS],
     peak_stream_bytes: [[usize; STREAMS]; ENDPOINTS],
@@ -422,12 +424,18 @@ async fn fast_stream_finishes_with_slow_stream_at_its_credit_limit() -> Result {
         let mut slow = std::pin::pin!(exchange(slow_client, slow_target, 17));
         let ready = async {
             entered.await?;
-            tunnel.wait_for(|stats| stats.frames[0][0] == WINDOW_FRAMES).await
+            tunnel
+                .wait_for(|stats| {
+                    stats.frames[0][0] == WINDOW_FRAMES
+                        && stats.received_frames[0][0] == WINDOW_FRAMES
+                })
+                .await
         };
         let stalled = tokio::select! {
             result = ready => result?,
             _ = &mut slow => return Err("slow stream finished before the gate opened".into()),
         };
+        assert!((1..=STREAM_BYTES).contains(&stalled.bytes[0][0]));
         let start = Instant::now();
         tokio::select! {
             result = exchange(fast_client, fast_target, 43) => result?,
@@ -436,6 +444,7 @@ async fn fast_stream_finishes_with_slow_stream_at_its_credit_limit() -> Result {
         let elapsed = start.elapsed();
         let after_fast = *tunnel.stats.borrow();
         assert_eq!(after_fast.frames[0][0], WINDOW_FRAMES);
+        assert_eq!(after_fast.received_frames[0][0], WINDOW_FRAMES);
         assert_eq!(after_fast.bytes[0][0], stalled.bytes[0][0]);
         assert!(after_fast.peak_stream_bytes[0][1] > 0);
         assert!(after_fast.peak_stream_bytes[1][1] > 0);
@@ -476,8 +485,14 @@ async fn websocket_close_releases_both_directions_with_full_windows() -> Result 
             peer.write_all(&data).await?;
         }
         tokio::try_join!(entered_a, entered_b, entered_c, entered_d)?;
-        let full = tunnel.wait_for(|stats| stats.frames == [[WINDOW_FRAMES; STREAMS]; ENDPOINTS]).await?;
-        assert!(full.bytes.iter().flatten().all(|&bytes| bytes > 0));
+        // Close after every DATA frame has been handed to a blocked writer or
+        // its queue, so both relay endpoints have deliveries to clean up.
+        let windows = [[WINDOW_FRAMES; STREAMS]; ENDPOINTS];
+        let full = tunnel
+            .wait_for(|stats| stats.frames == windows && stats.received_frames == windows)
+            .await?;
+        assert!(full.bytes.iter().flatten().all(|bytes| (1..=STREAM_BYTES).contains(bytes)));
+        assert!(full.tunnel_bytes() <= TUNNEL_BYTES);
 
         let done = tunnel.stop().await?;
         for mut peer in peers {
