@@ -17,6 +17,7 @@ toml = { version = "0.8", default-features = false, features = ["parse"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+tokio = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }

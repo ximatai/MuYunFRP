@@ -3,6 +3,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use muyun_frp_protocol::MAX_TOKEN;
 use serde::Deserialize;
@@ -15,6 +16,7 @@ pub(super) struct Config {
     pub cert: PathBuf,
     pub key: PathBuf,
     pub diagnostics_socket: Option<PathBuf>,
+    shutdown_grace_seconds: Option<u64>,
     pub tunnels: Vec<Tunnel>,
 }
 
@@ -29,6 +31,13 @@ pub(super) struct Tunnel {
 }
 
 impl Config {
+    pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+
+    pub fn shutdown_grace(&self) -> Duration {
+        self.shutdown_grace_seconds
+            .map_or(Self::DEFAULT_SHUTDOWN_GRACE, Duration::from_secs)
+    }
+
     pub fn read(path: &Path) -> Result<Self> {
         let input = fs::read_to_string(path).context("read Server configuration")?;
         // TOML diagnostics can include the entire input line, including a
@@ -47,6 +56,12 @@ impl Config {
         })?;
         if config.tunnels.is_empty() {
             return Err("Server configuration requires at least one tunnel".into());
+        }
+        if config
+            .shutdown_grace_seconds
+            .is_some_and(|seconds| !(1..=300).contains(&seconds))
+        {
+            return Err("shutdown_grace_seconds must be between 1 and 300".into());
         }
         if config
             .tunnels

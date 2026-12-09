@@ -1,5 +1,6 @@
 mod config;
 mod diagnostics;
+pub(crate) mod shutdown;
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
@@ -12,6 +13,7 @@ use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
 use muyun_frp_protocol::{AUTHENTICATED, BAD_TOKEN, BAD_VERSION, HELLO};
 use subtle::ConstantTimeEq;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
@@ -100,10 +102,16 @@ async fn launch(args: &[OsString]) -> Result<()> {
             let tcp = loopback(tcp, "TCP listen address")?;
             let token = token()?;
             let tls = load_tls(cert, key)?;
-            Listeners::bind(agent, tcp)
-                .await?
-                .run(&tls, token.as_encoded_bytes(), "", None)
-                .await
+            let signal = shutdown::signal()?;
+            let listeners = Listeners::bind(agent, tcp).await?;
+            let (stop, stopping) = watch::channel(false);
+            shutdown::run(
+                signal,
+                config::Config::DEFAULT_SHUTDOWN_GRACE,
+                stop,
+                listeners.run(&tls, token.as_encoded_bytes(), "", None, &stopping),
+            )
+            .await
         }
         _ => Err(USAGE.into()),
     }
@@ -125,7 +133,9 @@ fn load_tls(cert: impl AsRef<Path>, key: impl AsRef<Path>) -> Result<TlsAcceptor
 async fn configured(path: &Path) -> Result<()> {
     let config = config::Config::read(path)?;
     let directory = path.parent().unwrap_or(Path::new("."));
+    let grace = config.shutdown_grace();
     let tls = load_tls(directory.join(config.cert), directory.join(config.key))?;
+    let signal = shutdown::signal()?;
 
     let mut name_counts = HashMap::new();
     for tunnel in &config.tunnels {
@@ -170,6 +180,8 @@ async fn configured(path: &Path) -> Result<()> {
         .transpose()?;
     let tls = &tls;
     let statuses = &statuses;
+    let (stop, stopping) = watch::channel(false);
+    let stopping = &stopping;
     let mut active: FuturesUnordered<_> = ready
         .into_iter()
         .map(|tunnel| async move {
@@ -177,7 +189,7 @@ async fn configured(path: &Path) -> Result<()> {
             let status = &statuses[tunnel.name];
             let result = tunnel
                 .listeners
-                .run(tls, &tunnel.token, &prefix, Some(status))
+                .run(tls, &tunnel.token, &prefix, Some(status), stopping)
                 .await;
             status.stopped();
             if let Err(error) = result {
@@ -189,21 +201,31 @@ async fn configured(path: &Path) -> Result<()> {
         while active.next().await.is_some() {}
         Err("all configured tunnel listeners stopped".into())
     };
-    match endpoint {
-        Some(endpoint) => {
-            tokio::pin!(forwarding);
-            tokio::select! {
-                result = &mut forwarding => result,
-                result = endpoint.serve(statuses) => {
-                    if let Err(error) = result {
-                        eprintln!("Server diagnostics stopped: {error}");
+    let serving = async {
+        match endpoint {
+            Some(endpoint) => {
+                tokio::pin!(forwarding);
+                let diagnostics = async {
+                    tokio::select! {
+                        biased;
+                        () = shutdown::requested(stopping) => {}
+                        result = endpoint.serve(statuses) => {
+                            if let Err(error) = result {
+                                eprintln!("Server diagnostics stopped: {error}");
+                            }
+                        }
                     }
-                    forwarding.await
+                };
+                tokio::select! {
+                    biased;
+                    () = diagnostics => forwarding.await,
+                    result = &mut forwarding => result,
                 }
             }
+            None => forwarding.await,
         }
-        None => forwarding.await,
-    }
+    };
+    shutdown::run(signal, grace, stop, serving).await
 }
 
 struct ReadyTunnel<'a> {
@@ -278,6 +300,7 @@ impl Listeners {
         token: &[u8],
         log_prefix: &str,
         status: Option<&diagnostics::Status>,
+        stopping: &watch::Receiver<bool>,
     ) -> Result<()> {
         let Self {
             agent,
@@ -288,18 +311,36 @@ impl Listeners {
         eprintln!("{log_prefix}Agent listener: {agent_address}");
         eprintln!("{log_prefix}TCP listener: {tcp_address}");
 
+        let mut tcp = Some(tcp);
+        let stopping_requested = shutdown::requested(stopping);
+        tokio::pin!(stopping_requested);
         loop {
             let ws = tokio::select! {
+                biased;
+                () = &mut stopping_requested => return Ok(()),
                 result = accept_authenticated(&agent, tls, token, log_prefix) => result?,
-                result = reject_connections(&tcp) => return result.context("accept TCP without Agent"),
+                result = reject_connections(tcp.as_deref().unwrap()) => return result.context("accept TCP without Agent"),
             };
             if let Some(status) = status {
                 status.connected();
             }
             eprintln!("{log_prefix}Agent authenticated");
-            let result = tokio::select! {
-                result = session::run(ws, session::Side::Server(&tcp, log_prefix)) => result,
-                result = reject_connections(&agent) => return result.context("accept second Agent"),
+            let result = {
+                let session =
+                    session::run(ws, session::Side::Server(&mut tcp, stopping, log_prefix));
+                tokio::pin!(session);
+                tokio::select! {
+                    biased;
+                    () = &mut stopping_requested => {
+                        drop(agent);
+                        if let Err(error) = session.await {
+                            eprintln!("{log_prefix}Agent session ended during shutdown: {error}");
+                        }
+                        return Ok(());
+                    }
+                    result = &mut session => result,
+                    result = reject_connections(&agent) => return result.context("accept second Agent"),
+                }
             };
             if let Some(status) = status {
                 status.disconnected();

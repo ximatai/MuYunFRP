@@ -165,6 +165,7 @@ struct ServerSession {
     task: JoinHandle<Result<()>>,
     address: SocketAddr,
     outgoing: Outgoing,
+    stop: watch::Sender<bool>,
 }
 
 impl ServerSession {
@@ -174,8 +175,16 @@ impl ServerSession {
         let (peer, runtime, gate) = wss_pair().await?;
         let (outgoing, queue) = Outgoing::channel(TEST_RELAY_SLOTS, TEST_QUEUE);
         let session = Session::new(outgoing.clone(), "");
+        let (stop, stopping) = watch::channel(false);
         let task = tokio::spawn(async move {
-            drive(runtime, Side::Server(&listener, ""), session, queue).await
+            let mut listener = Some(Arc::new(listener));
+            drive(
+                runtime,
+                Side::Server(&mut listener, &stopping, ""),
+                session,
+                queue,
+            )
+            .await
         });
         Ok(Self {
             peer,
@@ -183,6 +192,7 @@ impl ServerSession {
             task,
             address,
             outgoing,
+            stop,
         })
     }
 
@@ -224,6 +234,47 @@ async fn expect_closed(socket: &mut TcpStream) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::ConnectionReset => Ok(()),
         result => Err(format!("expected closed TCP socket, got {result:?}").into()),
     }
+}
+
+#[tokio::test]
+async fn drain_preserves_a_pending_open_and_flushes_the_last_data_and_fin() -> Result<()> {
+    timeout(DEADLINE, async {
+        let mut server = ServerSession::start().await?;
+        let mut client = server.open(1).await?;
+        server.stop.send_replace(true);
+        server.gate.block();
+
+        // The Agent's dial was still pending at shutdown. Finish it and keep
+        // the writer blocked with DATA in flight and the final FIN queued.
+        send(&mut server.peer, 1, Frame::Opened).await?;
+        send(&mut server.peer, 1, Frame::Fin).await?;
+        assert_eq!(client.read(&mut [0]).await?, 0);
+        let payload = b"last client data";
+        client.write_all(payload).await?;
+        client.shutdown().await?;
+        server.gate.waiting.notified().await;
+        server.wait_for_spare_slots(TEST_QUEUE - 1).await;
+
+        drop(server.outgoing);
+        server.gate.unblock();
+        let mut received = Vec::new();
+        loop {
+            match receive(&mut server.peer).await? {
+                (1, Frame::Data(data)) => received.extend_from_slice(&data),
+                (1, Frame::Fin) => break,
+                frame => panic!("unexpected drain frame: {frame:?}"),
+            }
+        }
+        assert_eq!(received, payload);
+        assert!(matches!(
+            server.peer.next().await.transpose()?,
+            Some(Message::Close(Some(frame))) if frame.code == CloseCode::Away
+        ));
+        assert!(!server.task.is_finished());
+        server.peer.flush().await?;
+        server.task.await?
+    })
+    .await?
 }
 
 #[tokio::test]
@@ -592,7 +643,11 @@ async fn quiet_tcp_proxy_partition_reaps_both_sessions_and_their_streams() -> Re
         let (agent_ws, server_ws) = tokio::try_join!(connect, accept)?;
         let address = tcp.local_addr()?;
         let agent_task = tokio::spawn(run(agent_ws, Side::Agent(target.local_addr()?)));
-        let server_task = tokio::spawn(async move { run(server_ws, Side::Server(&tcp, "")).await });
+        let server_task = tokio::spawn(async move {
+            let mut tcp = Some(Arc::new(tcp));
+            let (_stop, stopping) = watch::channel(false);
+            run(server_ws, Side::Server(&mut tcp, &stopping, "")).await
+        });
 
         let mut client = TcpStream::connect(address).await?;
         let mut upstream = target.accept().await?.0;

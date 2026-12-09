@@ -122,7 +122,21 @@ MUYUN_FRP_TOKEN="$(cat "$config_dir/beta.token")" target/debug/muyun-frp-agent -
 - 配置文件无法读取、TOML 或字段结构错误、缺少隧道、名称缺失或无效，以及共享 TLS 配置错误会使 Server 退出。名称允许 1 至 64 个 ASCII 字母、数字、连字符或下划线，区分大小写。
 - 重复名称的条目均跳过。按文件顺序启动，先成功启动的隧道保留监听地址和凭据。后续隧道出现监听地址冲突或 token 值重复时跳过，并报告已有隧道名。
 - 地址或凭据无效、端口被占用等启动问题仅影响对应隧道。第二个监听绑定失败时立即关闭第一个监听。只要有一条隧道成功启动，Server 就继续运行。全部启动失败时返回非零退出码。
-- 修改配置或释放受占用的端口后，通过重启 Server 重新加载整份文件。重启会关闭现有连接，带 `--reconnect` 的 Agent 会重新连接，业务客户端需重新建立 TCP 连接。
+- 修改配置或释放受占用的端口后，通过重启 Server 重新加载整份文件。带 `--reconnect` 的 Agent 会重新连接，业务客户端可在入口恢复后建立新连接。
+
+## 计划停止和重启
+
+Unix Server 收到 `SIGTERM` 或 `SIGINT` 后，关闭 Agent 和业务 TCP 监听。已接纳的 TCP 流可以继续拨号和双向传输，保留数据与 FIN 的顺序。所有隧道共用同一个排空期限。所有会话提早排空时 Server 立即退出，到期时关闭剩余连接并记录超时。已经断线或触发传输超时的会话仍按原规则结束。
+
+默认期限是 30 秒，位置参数入口使用此默认值。TOML 可在第一个 `[[tunnels]]` 之前设置整数 `shutdown_grace_seconds`，范围为 1 至 300 秒。
+
+```toml
+shutdown_grace_seconds = 30
+```
+
+命令行运行时，用 `kill -TERM "$server_pid"` 停止并等待进程退出。启用本机诊断时，排空一开始即关闭诊断端点，期间查询返回退出码 `2`。日志记录排空开始、完成或到期。重启前按下一节的说明处理遗留的诊断 socket。
+
+用 systemd 管理时，`systemctl stop` 通过默认的 `SIGTERM` 发起排空。将 `TimeoutStopSec` 设得大于应用排空期限，并为进程退出留出余量。例如应用期限为 30 秒时，可设 `TimeoutStopSec=40s`。单独部署的 Agent 应保持运行直到 Server 排空完成，带 `--reconnect` 的 Agent 会等待 Server 恢复。
 
 ## 查询本机隧道状态
 
@@ -183,6 +197,7 @@ python3 server/tests/run_local_smoke.py
 python3 -B server/tests/run_session_recovery.py
 python3 -B server/tests/run_multi_tunnel.py
 python3 -B server/tests/run_tunnel_diagnostics.py
+python3 -B server/tests/run_graceful_shutdown.py
 ```
 
 脚本断言错误 token、未知 CA 和错误证书名称会被拒绝，第二个 Agent 无法加入已占用的会话。它验证目标拨号失败后可以继续开流，检查 32 条并发流的接纳上限，并在第三条流因目标停读而积压时验证另外两条流的完整请求、响应和 TCP 半关闭。慢目标恢复后校验已发送的全部字节。两次进程终止分别验证 Server 关闭业务客户端连接和 Agent 关闭目标连接。Runtime 测试还用可控时钟及回环代理验证空闲探测、错误 Pong、写入期限和无 FIN/RST 的双向阻断。
@@ -192,6 +207,8 @@ python3 -B server/tests/run_tunnel_diagnostics.py
 多隧道脚本使用同一个 Server 和两个 Agent，验证凭据隔离、两条独立转发路径、拨号失败和 Agent 断开时的隔离，以及同一配置重启。它还覆盖重复名称、监听与凭据冲突、外部占用端口时释放已绑定的监听，以及解析失败时不输出 token。
 
 本机诊断脚本验证入口启动失败、Agent 离线、目标不可用与 HTTP 探测成功的区别。它检查鉴权和断线后的状态、诊断期间另一条隧道的转发、退出码、凭据与响应脱敏，以及 Server 停止后查询失败。
+
+排空脚本用同一个 Server 和两条实际 Agent 隧道验证 `SIGTERM`。脚本在确认双监听关闭后检查新连接被拒绝，验证已有流的尾部数据和半关闭，并检查另一条持续打开的流在全局期限到达时被关闭。位置参数入口另测最后一条流完整结束和无已鉴权 Agent 时提前退出。
 
 Nginx 试点验收另需 `nginx` 和 `curl`。脚本把 [Nginx 示例](docs/nginx-pilot.conf) 渲染到临时目录内，用回环端口检查 Agent 来源准入、两段 TLS、域名和 Upgrade、HTTPS 双向转发、目标拨号失败，以及经 Nginx 502 自动重连。
 

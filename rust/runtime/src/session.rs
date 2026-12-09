@@ -14,12 +14,18 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
+use crate::server::shutdown;
 use crate::{DEADLINE, Result, flow};
 
 pub(crate) enum Side<'a> {
-    Server(&'a TcpListener, &'a str),
+    Server(
+        &'a mut Option<Arc<TcpListener>>,
+        &'a watch::Receiver<bool>,
+        &'a str,
+    ),
     Agent(SocketAddr),
 }
 
@@ -257,14 +263,21 @@ impl<'a> Session<'a> {
 
 async fn accept(side: &Side<'_>) -> io::Result<TcpStream> {
     match side {
-        Side::Server(listener, _) => Ok(listener.accept().await?.0),
-        Side::Agent(_) => pending().await,
+        Side::Server(listener, ..) if let Some(listener) = listener.as_ref() => {
+            Ok(listener.accept().await?.0)
+        }
+        _ => pending().await,
     }
 }
 
 enum Event {
     Accepted(TcpStream),
     Received(Message),
+}
+
+enum Drain {
+    Server,
+    Agent,
 }
 
 struct Probe {
@@ -320,7 +333,7 @@ pub(crate) async fn run<T: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<()> {
     let (outgoing, queue) = Outgoing::channel(RELAY_QUEUE, SEND_QUEUE);
     let log_prefix = match side {
-        Side::Server(_, prefix) => prefix,
+        Side::Server(_, _, prefix) => prefix,
         Side::Agent(_) => "",
     };
     drive(ws, side, Session::new(outgoing, log_prefix), queue).await
@@ -328,7 +341,7 @@ pub(crate) async fn run<T: AsyncRead + AsyncWrite + Unpin>(
 
 async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
     ws: WebSocketStream<T>,
-    side: Side<'_>,
+    mut side: Side<'_>,
     mut session: Session<'_>,
     mut queue: mpsc::Receiver<Queued>,
 ) -> Result<()> {
@@ -336,34 +349,34 @@ async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
 
     let (probes, mut pending_probe) = mpsc::channel::<Probe>(1);
     let (pong, _) = watch::channel(Pong::default());
-    let write = async {
-        loop {
-            tokio::select! {
-                // A Ping can pass queued application frames, but never
-                // interrupts a write or changes the application FIFO order.
-                biased;
-                Some(probe) = pending_probe.recv() => {
-                    writer.send(Message::Ping(Bytes::copy_from_slice(&probe.id.to_be_bytes()))).await?;
-                    let _ = probe.flushed.send(Instant::now());
-                }
-                queued = queue.recv() => {
-                    let Some(Queued { message, relay_slot }) = queued else {
-                        return Ok::<_, crate::Error>(());
-                    };
-                    // The writer owns one in-flight message beyond the FIFO budget.
-                    drop(relay_slot);
-                    timeout(DEADLINE, writer.send(message))
-                        .await
-                        .map_err(|_| "WebSocket write timed out")??;
-                }
-            }
+    let stopping = match &side {
+        Side::Server(_, stopping, _) => Some(*stopping),
+        Side::Agent(_) => None,
+    };
+    let shutdown = async {
+        match stopping {
+            Some(stopping) => shutdown::requested(stopping).await,
+            None => pending().await,
         }
     };
     let dispatch = async {
+        tokio::pin!(shutdown);
+        let mut draining = false;
         loop {
+            if draining && session.streams.is_empty() {
+                return Ok(Drain::Server);
+            }
             tokio::select! {
-                // Reap aborted work before accepting more opens.
                 biased;
+                () = &mut shutdown, if !draining => {
+                    let Side::Server(listener, ..) = &mut side else {
+                        unreachable!("only Server receives a process drain request");
+                    };
+                    listener.take();
+                    draining = true;
+                    eprintln!("{}Listeners closed; draining admitted streams", session.log_prefix);
+                }
+                // Reap aborted work before accepting more opens.
                 Some((id, completion)) = session.work.next() => session.complete(id, completion)?,
                 event = async {
                     let event: Result<Event> = tokio::select! {
@@ -388,19 +401,89 @@ async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                     }
                     // Tungstenite queues and flushes the matching Pong while reading.
                     Event::Received(Message::Ping(_)) => {}
+                    Event::Received(Message::Close(Some(frame)))
+                        if frame.code == CloseCode::Away && matches!(side, Side::Agent(_)) => {
+                        return Ok(Drain::Agent);
+                    }
                     Event::Received(Message::Close(_)) => return Err("WebSocket closed".into()),
                     Event::Received(_) => return Err("expected a binary WebSocket message".into()),
                 }
             }
         }
     };
-    // The dispatcher owns all TCP sockets and dial/relay futures. Returning
-    // from any branch drops the entire session, including in-progress dials.
-    tokio::select! {
-        result = write => result,
-        result = dispatch => result,
-        result = heartbeat(probes, &pong) => result,
+    let mut agent = {
+        let write = async {
+            loop {
+                tokio::select! {
+                    // A Ping can pass queued application frames, but never
+                    // interrupts a write or changes the application FIFO order.
+                    biased;
+                    Some(probe) = pending_probe.recv() => {
+                        writer.send(Message::Ping(Bytes::copy_from_slice(&probe.id.to_be_bytes()))).await?;
+                        let _ = probe.flushed.send(Instant::now());
+                    }
+                    queued = queue.recv() => {
+                        let Some(Queued { message, relay_slot }) = queued else {
+                            return Ok::<_, crate::Error>(());
+                        };
+                        // The writer owns one in-flight message beyond the FIFO budget.
+                        drop(relay_slot);
+                        timeout(DEADLINE, writer.send(message))
+                            .await
+                            .map_err(|_| "WebSocket write timed out")??;
+                    }
+                }
+            }
+        };
+        tokio::pin!(write);
+        let drain: Result<Drain> = tokio::select! {
+            result = &mut write => return result,
+            result = dispatch => result,
+            result = heartbeat(probes, &pong) => return result,
+        };
+        match drain? {
+            Drain::Server => {
+                // Release every sender, including aborted relay work, then let
+                // the same writer finish its in-flight message and the FIFO.
+                drop(session);
+                write.await?;
+                None
+            }
+            Drain::Agent => Some(session),
+        }
+    };
+    if let Some(session) = &mut agent {
+        // The Server has already received both directions' terminal events on
+        // its side. Deliver its buffered tail to target TCP sockets before
+        // flushing the Close reply that tungstenite queued while reading.
+        timeout(DEADLINE, async {
+            while !session.streams.is_empty() {
+                tokio::select! {
+                    Some((id, completion)) = session.work.next() => session.complete(id, completion)?,
+                    // No more application messages can be sent after Close.
+                    Some(_) = queue.recv() => {}
+                }
+            }
+            writer.flush().await?;
+            Ok::<_, crate::Error>(())
+        })
+        .await
+        .map_err(|_| "WebSocket drain reply timed out")??;
+    } else {
+        writer
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Away,
+                reason: "".into(),
+            })))
+            .await?;
+        while let Some(message) = reader.next().await {
+            if matches!(message?, Message::Close(_)) {
+                return Ok(());
+            }
+        }
+        return Err("WebSocket closed before drain reply".into());
     }
+    Err("WebSocket closed by Server for shutdown".into())
 }
 
 #[cfg(test)]

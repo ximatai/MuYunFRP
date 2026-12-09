@@ -227,7 +227,8 @@ def smoke(bin_dir, directory):
         replacement.expect("Agent authenticated")
         server.expect("Agent authenticated")
         with connect(tcp_port), accepted(listener) as idle_target:
-            server.stop()
+            server.process.kill()
+            server.process.wait(timeout=TIMEOUT)
             assert_closed(idle_target)
             replacement.expect("Agent: Server session ended:")
             assert replacement.process.wait(timeout=TIMEOUT) != 0
