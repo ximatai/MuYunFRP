@@ -54,3 +54,9 @@ curl --fail --show-error -H 'Host: app.example.test' http://127.0.0.1:18082/heal
 同一业务并行试点前，在目标主机核对实际 DNS、证书链和 Nginx 生效的来源规则，分别验证允许与拒绝来源。先用独立域名或端口发真实业务请求并记录结果，保留原 Java 入口。
 
 公网试点已用同一业务目标演练 Rust → 隔离 Java → Rust。演练仅调整验证域名的 Nginx 上游，每次都确认 `/health` 返回 200、`/ws` 与 `/fs` 完成 WebSocket 升级及 Ping/Pong，`/fs` 协商到 `sip` 子协议。Java 回退实例的端口均绑定回环，Agent 通过本机 SSH 转发接入。演练结束后验证域名继续使用 Rust，临时 Java 实例和转发已停止。此次验证未发送设备业务消息或上传数据，生产流量迁移仍需单独验收。
+
+## 公网多隧道试点
+
+先在隔离的 Linux x86_64 Alpine 容器用实际二进制复验 TOML、双隧道转发、部分绑定回收、同 UID Unix socket 诊断、超时回收和重启。容器在 ARM64 宿主上兼容执行。本次现场另在 CentOS Stream 9 x86_64 上启动独立 Server，由 Nginx 1.20.1 让两个测试业务域名共用公网 `443`。对应的两个 Agent 接入域名都通过证书与来源校验，Rust 监听全部绑定回环。
+
+两个测试目标分别返回可区分的 `/health` 内容，现场 `status` 和 `check` 也确认各自已鉴权且探测成功。未放行来源访问两个 Agent WSS 入口均返回 403。只暂停 Alpha Agent 时，Alpha 在约 30 秒后返回 502，Beta 在中断和恢复期间的 13 次 HTTPS 检查全部成功。恢复 Alpha 后，同一个 Agent 进程重新鉴权并正常转发。外部试点使用合成业务数据，验收结束撤下该组代理转发并停止临时服务。原单隧道试点和 Java 服务继续运行。
