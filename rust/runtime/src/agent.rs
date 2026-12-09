@@ -7,12 +7,14 @@ use std::time::Duration;
 use bytes::BytesMut;
 use futures_util::SinkExt;
 use muyun_frp_protocol::{AUTHENTICATED, BAD_TOKEN, BAD_VERSION, HELLO};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, lookup_host};
 use tokio::time::{Instant, sleep, timeout};
-use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+use tokio_rustls::rustls::pki_types::{CertificateDer, DnsName, ServerName, pem::PemObject};
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::{TlsConnector, client};
-use tokio_tungstenite::tungstenite::{Error as WebSocketError, Message, error::ProtocolError};
+use tokio_tungstenite::tungstenite::{
+    Error as WebSocketError, Message, error::ProtocolError, http::StatusCode,
+};
 use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 
 use crate::{
@@ -22,6 +24,69 @@ use crate::{
 const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(4);
 const BACKOFF_RESET_AFTER: Duration = Duration::from_secs(10);
+const USAGE: &str = "usage: muyun-frp-agent [--reconnect] <server-address> <tls-name> <tcp-target> <ca-pem>\n       muyun-frp-agent [--reconnect] --wss <domain[:port]> <tcp-target> <ca-pem>";
+
+enum ServerEndpoint {
+    Loopback(SocketAddr, ServerName<'static>),
+    Wss(DnsName<'static>, u16),
+}
+
+impl ServerEndpoint {
+    fn wss(authority: &str) -> Result<Self> {
+        let (domain, port) = match authority.split_once(':') {
+            Some((domain, port)) => (
+                domain,
+                port.parse::<u16>()
+                    .ok()
+                    .filter(|&port| port != 0)
+                    .ok_or("WSS port must be between 1 and 65535")?,
+            ),
+            None => (authority, 443),
+        };
+        let ServerName::DnsName(domain) =
+            ServerName::try_from(domain.to_owned()).context("WSS DNS name")?
+        else {
+            return Err("WSS endpoint requires a DNS name".into());
+        };
+        Ok(Self::Wss(domain, port))
+    }
+
+    fn handshake_identity(&self) -> (String, ServerName<'static>) {
+        match self {
+            Self::Loopback(address, name) => (format!("wss://{address}/"), name.clone()),
+            Self::Wss(domain, 443) => (
+                format!("wss://{}/", domain.as_ref()),
+                ServerName::DnsName(domain.clone()),
+            ),
+            Self::Wss(domain, port) => (
+                format!("wss://{}:{port}/", domain.as_ref()),
+                ServerName::DnsName(domain.clone()),
+            ),
+        }
+    }
+
+    async fn open_tcp(&self) -> std::result::Result<TcpStream, ConnectionFailure> {
+        let result = match self {
+            Self::Loopback(address, _) => TcpStream::connect(address).await,
+            Self::Wss(domain, port) => {
+                // Resolve for every attempt, including reconnects. Host and SNI
+                // continue to come from the configured domain.
+                let addresses: Vec<_> = lookup_host((domain.as_ref(), *port))
+                    .await
+                    .context("resolve WSS DNS name")
+                    .map_err(ConnectionFailure::Temporary)?
+                    .collect();
+                if addresses.is_empty() {
+                    return Err(ConnectionFailure::Temporary(
+                        "WSS DNS name resolved to no addresses".into(),
+                    ));
+                }
+                TcpStream::connect(addresses.as_slice()).await
+            }
+        };
+        result.map_err(|error| ConnectionFailure::transport("connect Server TCP", error))
+    }
+}
 
 enum ConnectionFailure {
     Temporary(Error),
@@ -44,6 +109,15 @@ impl ConnectionFailure {
                             | ProtocolError::ResetWithoutClosingHandshake
                     )
             )
+        ) || matches!(
+            error.downcast_ref::<WebSocketError>(),
+            Some(WebSocketError::Http(response))
+                if matches!(
+                    response.status(),
+                    StatusCode::BAD_GATEWAY
+                        | StatusCode::SERVICE_UNAVAILABLE
+                        | StatusCode::GATEWAY_TIMEOUT
+                )
         ) || io_error.is_some_and(|error| {
             matches!(
                 error.kind(),
@@ -70,27 +144,24 @@ impl ConnectionFailure {
 }
 
 async fn connect(
-    server: SocketAddr,
-    name: ServerName<'static>,
+    server: &ServerEndpoint,
     tls: &TlsConnector,
     token: &[u8],
 ) -> std::result::Result<WebSocketStream<client::TlsStream<TcpStream>>, ConnectionFailure> {
     use ConnectionFailure::{Permanent, Temporary};
     let handshake = async {
-        let tcp = TcpStream::connect(server)
-            .await
-            .map_err(|error| ConnectionFailure::transport("connect Server TCP", error))?;
+        let tcp = server.open_tcp().await?;
         tcp.set_nodelay(true)
             .context("configure Server TCP")
             .map_err(Permanent)?;
+        let (uri, name) = server.handshake_identity();
         let tls = tls
             .connect(name, tcp)
             .await
             .map_err(|error| ConnectionFailure::transport("verify Server TLS", error))?;
-        let (mut ws, _) =
-            client_async_with_config(format!("wss://{server}/"), tls, Some(ws_config()))
-                .await
-                .map_err(|error| ConnectionFailure::transport("WebSocket handshake", error))?;
+        let (mut ws, _) = client_async_with_config(uri, tls, Some(ws_config()))
+            .await
+            .map_err(|error| ConnectionFailure::transport("WebSocket handshake", error))?;
         let mut hello = BytesMut::with_capacity(HELLO.len() + token.len());
         hello.extend_from_slice(HELLO);
         hello.extend_from_slice(token);
@@ -119,13 +190,18 @@ async fn connect(
 pub async fn agent(args: impl Iterator<Item = OsString>) -> Result<()> {
     let mut args = args.peekable();
     let reconnect = args.next_if(|arg| arg == "--reconnect").is_some();
-    let [server, tls_name, target, ca]: [_; 4] = args.collect::<Vec<_>>().try_into().map_err(|_| {
-        "usage: muyun-frp-agent [--reconnect] <server-address> <tls-name> <tcp-target> <ca-pem>"
-    })?;
-    let server = destination(&server, "Server address")?;
+    let [server, name, target, ca]: [_; 4] =
+        args.collect::<Vec<_>>().try_into().map_err(|_| USAGE)?;
+    let server = if server == "--wss" {
+        ServerEndpoint::wss(name.to_str().ok_or("WSS endpoint must be valid UTF-8")?)?
+    } else {
+        ServerEndpoint::Loopback(
+            destination(&server, "Server address")?,
+            ServerName::try_from(name.into_string().map_err(|_| "invalid TLS name")?)
+                .context("TLS name")?,
+        )
+    };
     let target = destination(&target, "TCP target")?;
-    let tls_name = ServerName::try_from(tls_name.into_string().map_err(|_| "invalid TLS name")?)
-        .context("TLS name")?;
     let token = token()?;
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_file_iter(ca).context("open Agent CA file")? {
@@ -144,7 +220,7 @@ pub async fn agent(args: impl Iterator<Item = OsString>) -> Result<()> {
 
     let mut delay = INITIAL_BACKOFF;
     loop {
-        let error = match connect(server, tls_name.clone(), &tls, token.as_encoded_bytes()).await {
+        let error = match connect(&server, &tls, token.as_encoded_bytes()).await {
             Ok(ws) => {
                 eprintln!("Agent authenticated");
                 let started = Instant::now();
@@ -182,6 +258,42 @@ mod tests {
     use super::*;
     use crate::test_support::tls_pair;
 
+    #[test]
+    fn public_endpoint_uses_dns_identity_and_https_port() -> Result<()> {
+        for (authority, expected_port, expected_uri) in [
+            ("agent.example.test", 443, "wss://agent.example.test/"),
+            (
+                "agent.example.test:9443",
+                9443,
+                "wss://agent.example.test:9443/",
+            ),
+        ] {
+            let endpoint = ServerEndpoint::wss(authority)?;
+            let ServerEndpoint::Wss(_, port) = &endpoint else {
+                panic!("expected WSS endpoint");
+            };
+            assert_eq!(*port, expected_port);
+            assert_eq!(
+                endpoint.handshake_identity(),
+                (
+                    expected_uri.to_owned(),
+                    ServerName::try_from("agent.example.test")?
+                )
+            );
+        }
+        for invalid in [
+            "agent.example.test:0",
+            "agent.example.test:65536",
+            "agent.example.test/path",
+            "ws://agent.example.test",
+            "127.0.0.1:443",
+            "[::1]:443",
+        ] {
+            assert!(ServerEndpoint::wss(invalid).is_err(), "{invalid}");
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn explicit_version_rejection_is_permanent() -> Result<()> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -194,12 +306,9 @@ mod tests {
             ws.send(Message::binary(BAD_VERSION)).await?;
             Ok::<_, Error>(())
         };
-        let agent = connect(
-            listener.local_addr()?,
-            ServerName::try_from("localhost")?,
-            &connector,
-            b"fixture",
-        );
+        let endpoint =
+            ServerEndpoint::Loopback(listener.local_addr()?, ServerName::try_from("localhost")?);
+        let agent = connect(&endpoint, &connector, b"fixture");
         let (server, result) = timeout(DEADLINE, async { tokio::join!(server, agent) }).await?;
         server?;
         let Err(ConnectionFailure::Permanent(error)) = result else {

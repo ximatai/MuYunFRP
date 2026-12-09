@@ -1,4 +1,4 @@
-//! Loopback-only Server and Agent entry points for the experimental tunnel.
+//! Server and Agent entry points for the experimental tunnel.
 
 mod agent;
 mod flow;

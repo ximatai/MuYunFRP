@@ -1,6 +1,6 @@
-# MuYunFRP Rust 本机开发版
+# MuYunFRP Rust 开发版
 
-当前开发版通过一条 WSS 连接转发一个 TCP 入口。Server 同时接受一个已鉴权的 Agent，Agent 为每条转发连接拨号到同一个 TCP 目标。两个监听地址、Server 的连接地址和目标地址都必须是显式回环地址。Server 等待下一次 Agent 连接。默认情况下，Agent 在传输中断后退出，由操作者重新运行。
+当前开发版通过一条 WSS 连接转发一个 TCP 入口。Server 同时接受一个已鉴权的 Agent，Agent 为每条转发连接拨号到同一个 TCP 目标。两个 Server 监听地址和 Agent 的 TCP 目标都必须是显式回环地址。Agent 默认直连回环地址，也可以显式选择 [Nginx 公网 WSS 入口](docs/public-pilot.md)。Server 等待下一次 Agent 连接。默认情况下，Agent 在传输中断后退出，由操作者重新运行。
 
 | 路径 | 职责 |
 | --- | --- |
@@ -92,6 +92,12 @@ python3 -B server/tests/run_session_recovery.py
 
 重连脚本使用实际二进制及本地 TCP 代理，验证 Agent 先启动、退避至上限后连上后启动的 Server。代理在保持 TCP 套接字打开的同时暂停双向转发，脚本确认两端关闭旧流，随后恢复代理并用同一个 Agent 进程完成新的转发。脚本也验证了传输直接关闭后的恢复。
 
+Nginx 试点验收另需 `nginx` 和 `curl`。脚本把 [Nginx 示例](docs/nginx-pilot.conf) 渲染到临时目录内，用回环端口检查两段 TLS、域名和 Upgrade、HTTPS 双向转发、目标拨号失败，以及经 Nginx 502 自动重连。
+
+```sh
+python3 -B server/tests/run_nginx_pilot.py
+```
+
 ## 协议与资源上限
 
 - Agent 通过 TLS 校验证书链及名称，再通过 WSS 发送带有实验版标识 `MuYunFRP-local/1` 的鉴权消息。Server 在允许开流前校验版本和 token。握手最长 10 秒。
@@ -101,7 +107,7 @@ python3 -B server/tests/run_session_recovery.py
 - 拨号或 TCP 转发失败时关闭对应流。如果发送队列已满且需要新入队的控制消息，会话立即结束。WSS 单条消息发送及 flush 在 10 秒内未完成，或检测到传输中断时，也结束会话并释放其队列、TCP 套接字和待完成的拨号。
 - 鉴权后两端都使用标准 WebSocket Ping/Pong 检测半开连接。首次 Ping 在会话启动 20 秒后调度，此后从上一条 Ping 写入并 flush 完成起间隔 20 秒。到调度时间起 10 秒内须完成 Ping 写入及 flush，写入完成后 10 秒内须收到载荷匹配的 Pong。Ping 使用单独的发送槽，在当前消息写完后优先发送，应用消息仍按 FIFO 顺序发送。任一探测期限超时会释放整个会话。该探测仅检查 WSS，业务 TCP 流的空闲和停读不影响探测。
 
-本轮范围是单隧道、单目标、单活跃 Agent 的本机验证。公网接入、受控 RTT 和丢包、长期运行与高并发容量仍待验收。管理 API、配置持久化和生产 TLS 配置留待后续开发。
+本轮范围是单隧道、单目标、单活跃 Agent。隔离回环验证覆盖直连和 Nginx 双入口。真实公网接入、受控 RTT 和丢包、长期运行与高并发容量仍待验收。管理 API 和配置持久化留待后续开发。
 
 ## 独立评审
 

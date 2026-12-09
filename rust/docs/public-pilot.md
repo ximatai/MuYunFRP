@@ -1,0 +1,46 @@
+# Rust 单隧道公网试点
+
+Server 和 Nginx 部署在同一台主机上。示例使用两个 HTTPS 虚拟主机，可以在同一个 Nginx 监听端口上按域名分流。两个域名均解析到 Nginx。示例监听 IPv4，启用 IPv6 时给两个虚拟主机配置对应的 IPv6 监听再发布 AAAA 记录。
+
+| 对外入口 | Nginx 上游 | 后续连接 |
+| --- | --- | --- |
+| `wss://agent.example.test/` | `https://127.0.0.1:18080/` | Rust Server 在 TLS 和 WebSocket 升级后校验 Agent token |
+| `https://app.example.test/` | `http://127.0.0.1:18081/` | Rust Server 经已鉴权的会话转发到 Agent，Agent 拨号至本机 `127.0.0.1:18082` |
+
+## 配置
+
+1. 为两个公网域名准备各自匹配的前端证书和完整证书链。为 Rust Server 准备一张包含 DNS SAN `rust-agent.internal` 的证书，及其证书链、私钥和签发 CA。Nginx 通过回环 IP 连接 Rust Server，用 `rust-agent.internal` 发送 SNI 并验证证书名称。这个内部证书名称无需 DNS 记录。
+2. 配置双方的 `MUYUN_FRP_TOKEN`，用同一个试点专用随机 token。Nginx 无需 token。以下命令假定已经构建 Rust 二进制，并从受限的配置加载了 token。在 Nginx 主机启动 Server。
+
+   ```sh
+   target/debug/muyun-frp-server 127.0.0.1:18080 127.0.0.1:18081 \
+     /path/to/rust-server-fullchain.pem /path/to/rust-server-key.pem
+   ```
+
+3. 将 [Nginx 示例](nginx-pilot.conf) 放入 `http` 块包含的配置目录，替换域名、证书路径和回环端口。确认 `proxy_ssl_trusted_certificate` 指向 Rust Server 的签发 CA 文件。执行 `nginx -t`，通过后再重载。头部转发与上游证书校验指令见 [Nginx WebSocket 代理](https://nginx.org/en/docs/http/websocket.html) 和 [Nginx HTTP 代理模块](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)。
+4. 在目标服务所在主机启动 Agent。最后一个参数是验证 **公网 Agent 入口**证书所需的 PEM CA bundle。
+
+   ```sh
+   target/debug/muyun-frp-agent --reconnect --wss agent.example.test \
+     127.0.0.1:18082 /path/to/agent-edge-ca.pem
+   ```
+
+   公网模式接受 `--wss <domain[:port]>`，路径固定为 `/`。省略端口时使用 443。Agent 将域名用于 TLS 名称校验和 SNI，WebSocket Host 包含域名及非默认端口。每次尝试均调用系统解析器，按解析器返回的地址顺序尝试 TCP，直至连接成功或达到 10 秒的总握手期限。地址更新受系统或上游 DNS 缓存影响。使用 `--reconnect` 时，解析失败、临时传输错误和网关 HTTP 502、503、504 进入原有指数退避。Agent 自身的 TLS 校验错误、重定向和明确的鉴权拒绝会终止进程。每个建连尝试都使用 TLS。原有的回环命令仍可直连 Rust Server。
+
+## 按三段检查
+
+| 检查点 | 操作与可取得的证据 |
+| --- | --- |
+| 公网业务 HTTPS 入口 | 从外部对 `https://app.example.test/<health-path>` 发实际业务健康请求，核对应用的预期状态及响应内容，并对照 Nginx 访问和错误日志。TLS 或域名路由出错时先查入口。收到 HTTP 502 时继续查会话和目标。拿到预期业务响应可确认此次请求的三段链路。 |
+| Agent 会话 | 在运行中的 Server 和 Agent 日志里对照本次启动或最近一次重连的 `Agent authenticated`，并查看其后的 `Agent session ended`、`Agent reconnect` 或退出信息。Agent 握手阶段报告 DNS、TCP、TLS、WebSocket 或鉴权错误。若收到 Nginx 502，查 Nginx 错误日志中的回环连接和上游证书验证结果。鉴权日志只代表当时成功，需结合当前进程及新业务请求判断。检查期间使用现有会话。 |
+| Agent 到业务目标 | 在 Agent 主机用同一路径直探 `http://127.0.0.1:18082/<health-path>`，必要时带业务 Host。再发一次公网请求，核对 Agent 的 `stream …: target dial:`、Server 的 `Agent rejected target connection` 和目标访问日志。目标实际收到请求且内容匹配可证实转发到达。 |
+
+示例请求，使用业务实际提供的健康路径和对应的 CA bundle。
+
+```sh
+curl --fail --show-error --cacert /path/to/app-edge-ca.pem \
+  https://app.example.test/health
+curl --fail --show-error -H 'Host: app.example.test' http://127.0.0.1:18082/health
+```
+
+业务入口示例转发 HTTP 和支持 Upgrade 的 WebSocket。保留应用自己的访问控制，启用公网业务入口前核对试点域名实际公开的路径。下一步是在独立试点域名上用一条真实业务并行验证，之后按[迁移与上线验收](migration.md)演练切换和回滚。
