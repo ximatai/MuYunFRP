@@ -17,7 +17,7 @@ Server 和 Nginx 部署在同一台主机上。示例使用两个 HTTPS 虚拟�
      /path/to/rust-server-fullchain.pem /path/to/rust-server-key.pem
    ```
 
-3. 将 [Nginx 示例](nginx-pilot.conf) 放入 `http` 块包含的配置目录，替换域名、证书路径和回环端口。确认 `proxy_ssl_trusted_certificate` 指向 Rust Server 的签发 CA 文件。在 Agent 入口的 `deny all;` 前添加已知 Agent 出口的 IP 或 CIDR。模板中的 `allow` 示例处于注释状态，填写有效规则前，所有来源的升级请求都会被拒绝。核对来源规则和业务访问策略后执行 `nginx -t`，通过后再重载。[Nginx 来源规则](https://nginx.org/en/docs/http/ngx_http_access_module.html) · [WebSocket 代理](https://nginx.org/en/docs/http/websocket.html) · [上游 TLS 配置](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)
+3. 将 [Nginx 示例](nginx-pilot.conf) 放入 `http` 块包含的配置目录，替换域名、证书路径和回环端口。确认 `proxy_ssl_trusted_certificate` 指向 Rust Server 的签发 CA 文件，并保留上游 `proxy_ssl_protocols TLSv1.3;`。在 Agent 入口的 `deny all;` 前添加已知 Agent 出口的 IP 或 CIDR。模板中的 `allow` 示例处于注释状态，填写有效规则前，所有来源的升级请求都会被拒绝。核对来源规则和业务访问策略后执行 `nginx -t`，通过后再重载。[Nginx 来源规则](https://nginx.org/en/docs/http/ngx_http_access_module.html) · [WebSocket 代理](https://nginx.org/en/docs/http/websocket.html) · [上游 TLS 配置](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)
 
    直连 Nginx 时，以 Nginx 实际看到的连接来源为准。前面还有代理时，仅在能限定提供地址信息的可信代理，且能确认代理会清洗客户端自填的转发头或提供可信来源链时，才使用 Nginx real IP 恢复来源。检查生效的 `set_real_ip_from` 仅覆盖这些可信代理，禁止直接以客户端自填的 `X-Forwarded-For` 做准入。无法验证来源时，使用仅允许试点 Agent 访问的专用隔离入口。[Nginx real IP 配置](https://nginx.org/en/docs/http/ngx_http_realip_module.html)
 4. 在目标服务所在主机启动 Agent。最后一个参数是验证 **公网 Agent 入口**证书所需的 PEM CA bundle。
