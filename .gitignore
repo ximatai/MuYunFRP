@@ -5,3 +5,4 @@ out
 .DS_Store
 # Local runtime configuration; keep application-demo.yml examples tracked.
 application.yml
+/rust/target/

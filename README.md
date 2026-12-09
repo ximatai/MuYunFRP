@@ -1,5 +1,7 @@
 # MuYun-FRP
 
+Rust 版本的目录、开发流程和验收计划见 [Rust 开发入口](rust/README.md)。
+
 MuYun-FRP 是一个自用轻量内网穿透工具，用来在网络单向可通的场景下，把内网 TCP 服务暴露到公网。当前版本聚焦可靠 TCP 透传：Server 通常部署在公网机器上，Agent 部署在内网机器上，用户访问 Server 的开放端口后，流量会经由 Agent 转发到内网真实服务。
 
 HTTP 服务也可以通过 TCP 透传使用，但当前不做 HTTP Host/SNI 路由。
