@@ -19,7 +19,7 @@ use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 use crate::{DEADLINE, Result, flow};
 
 pub(crate) enum Side<'a> {
-    Server(&'a TcpListener),
+    Server(&'a TcpListener, &'a str),
     Agent(SocketAddr),
 }
 
@@ -101,16 +101,18 @@ enum Completion {
 
 type Work = BoxFuture<'static, (StreamId, Option<Completion>)>;
 
-struct Session {
+struct Session<'a> {
+    log_prefix: &'a str,
     outgoing: Outgoing,
     streams: HashMap<StreamId, Stream>,
     work: FuturesUnordered<Work>,
     last_id: StreamId,
 }
 
-impl Session {
-    fn new(outgoing: Outgoing) -> Self {
+impl<'a> Session<'a> {
+    fn new(outgoing: Outgoing, log_prefix: &'a str) -> Self {
         Self {
+            log_prefix,
             outgoing,
             streams: HashMap::new(),
             work: FuturesUnordered::new(),
@@ -206,12 +208,15 @@ impl Session {
                 if let (Phase::Opening(tcp), Frame::Opened) = (stream.phase, frame) {
                     self.relay(id, tcp);
                 } else {
-                    eprintln!("stream {id}: Agent rejected target connection");
+                    eprintln!(
+                        "{}stream {id}: Agent rejected target connection",
+                        self.log_prefix
+                    );
                 }
             }
             (Phase::Active(dispatch), frame) => {
                 if let Err(error) = dispatch.deliver(frame) {
-                    eprintln!("stream {id}: {error}");
+                    eprintln!("{}stream {id}: {error}", self.log_prefix);
                     self.streams.remove(&id).unwrap().work.abort();
                     self.outgoing.control(id, Frame::Reset)?;
                 }
@@ -233,15 +238,15 @@ impl Session {
                 self.relay(id, tcp);
             }
             Completion::Dialed(Err(error)) => {
-                eprintln!("stream {id}: target dial: {error}");
+                eprintln!("{}stream {id}: target dial: {error}", self.log_prefix);
                 self.outgoing.control(id, Frame::OpenFailed)?;
             }
             Completion::OpenTimedOut => {
-                eprintln!("stream {id}: open timed out");
+                eprintln!("{}stream {id}: open timed out", self.log_prefix);
                 self.outgoing.control(id, Frame::Reset)?;
             }
             Completion::Relayed(Err(error)) => {
-                eprintln!("stream {id}: TCP relay: {error}");
+                eprintln!("{}stream {id}: TCP relay: {error}", self.log_prefix);
                 self.outgoing.control(id, Frame::Reset)?;
             }
             Completion::Relayed(Ok(())) => {}
@@ -252,7 +257,7 @@ impl Session {
 
 async fn accept(side: &Side<'_>) -> io::Result<TcpStream> {
     match side {
-        Side::Server(listener) => Ok(listener.accept().await?.0),
+        Side::Server(listener, _) => Ok(listener.accept().await?.0),
         Side::Agent(_) => pending().await,
     }
 }
@@ -314,13 +319,17 @@ pub(crate) async fn run<T: AsyncRead + AsyncWrite + Unpin>(
     side: Side<'_>,
 ) -> Result<()> {
     let (outgoing, queue) = Outgoing::channel(RELAY_QUEUE, SEND_QUEUE);
-    drive(ws, side, Session::new(outgoing), queue).await
+    let log_prefix = match side {
+        Side::Server(_, prefix) => prefix,
+        Side::Agent(_) => "",
+    };
+    drive(ws, side, Session::new(outgoing, log_prefix), queue).await
 }
 
 async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
     ws: WebSocketStream<T>,
     side: Side<'_>,
-    mut session: Session,
+    mut session: Session<'_>,
     mut queue: mpsc::Receiver<Queued>,
 ) -> Result<()> {
     let (mut writer, mut reader) = ws.split();

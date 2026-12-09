@@ -1,0 +1,229 @@
+mod config;
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
+use muyun_frp_protocol::{AUTHENTICATED, BAD_TOKEN, BAD_VERSION, HELLO};
+use subtle::ConstantTimeEq;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use tokio_tungstenite::tungstenite::protocol::Message;
+use tokio_tungstenite::{WebSocketStream, accept_async_with_config};
+
+use crate::{Context, DEADLINE, Error, Result, loopback, next_binary, session, token, ws_config};
+
+async fn accept_authenticated(
+    listener: &TcpListener,
+    tls: &TlsAcceptor,
+    token: &[u8],
+    log_prefix: &str,
+) -> Result<WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>> {
+    loop {
+        let (tcp, _) = listener.accept().await.context("accept Agent TCP")?;
+        let handshake = async {
+            tcp.set_nodelay(true).context("configure Agent TCP")?;
+            let connection = tls.accept(tcp).await.context("TLS handshake")?;
+            let mut ws = accept_async_with_config(connection, Some(ws_config()))
+                .await
+                .context("WebSocket handshake")?;
+            let hello = next_binary(&mut ws).await.context("Agent authentication")?;
+            let response = match hello.strip_prefix(HELLO) {
+                None => BAD_VERSION,
+                Some(candidate) if !bool::from(candidate.ct_eq(token)) => BAD_TOKEN,
+                Some(_) => AUTHENTICATED,
+            };
+            ws.send(Message::Binary(Bytes::from_static(response)))
+                .await
+                .context("Agent authentication response")?;
+            match response {
+                AUTHENTICATED => Ok::<_, Error>(ws),
+                BAD_VERSION => Err("unsupported experimental protocol version".into()),
+                _ => Err("Agent authentication rejected".into()),
+            }
+        };
+        match timeout(DEADLINE, handshake).await {
+            Ok(Ok(ws)) => return Ok(ws),
+            Ok(Err(error)) => eprintln!("{log_prefix}Agent connection: {error}"),
+            Err(_) => eprintln!("{log_prefix}Agent connection: handshake timed out"),
+        }
+    }
+}
+
+const USAGE: &str = "usage: muyun-frp-server <agent-listen> <tcp-listen> <cert-pem> <key-pem>\n       muyun-frp-server --config <file.toml>";
+
+pub async fn server(args: impl Iterator<Item = OsString>) -> Result<()> {
+    let args = args.collect::<Vec<_>>();
+    match args.as_slice() {
+        [flag, path] if flag == "--config" => configured(Path::new(path)).await,
+        [agent, tcp, cert, key] if agent != "--config" => {
+            let agent = loopback(agent, "Agent listen address")?;
+            let tcp = loopback(tcp, "TCP listen address")?;
+            let token = token()?;
+            let tls = load_tls(cert, key)?;
+            Listeners::bind(agent, tcp)
+                .await?
+                .run(&tls, token.as_encoded_bytes(), "")
+                .await
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn load_tls(cert: impl AsRef<Path>, key: impl AsRef<Path>) -> Result<TlsAcceptor> {
+    let certs = CertificateDer::pem_file_iter(cert)
+        .context("open Server certificate chain")?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context("read Server certificate chain")?;
+    let key = PrivateKeyDer::from_pem_file(key).context("read Server private key")?;
+    let config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("configure Server TLS")?;
+    Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+async fn configured(path: &Path) -> Result<()> {
+    let config = config::Config::read(path)?;
+    let directory = path.parent().unwrap_or(Path::new("."));
+    let tls = load_tls(directory.join(config.cert), directory.join(config.key))?;
+
+    let mut name_counts = HashMap::new();
+    for tunnel in &config.tunnels {
+        *name_counts.entry(tunnel.name.as_str()).or_insert(0) += 1;
+    }
+    let mut ready: Vec<ReadyTunnel<'_>> = Vec::new();
+    for tunnel in &config.tunnels {
+        let result = if name_counts[tunnel.name.as_str()] == 1 {
+            start_tunnel(tunnel, directory, &ready).await
+        } else {
+            Err("duplicate tunnel name".into())
+        };
+        match result {
+            Ok(tunnel) => ready.push(tunnel),
+            Err(error) => eprintln!("Tunnel {}: startup failed: {error}", tunnel.name),
+        }
+    }
+    if ready.is_empty() {
+        return Err("no configured tunnel started".into());
+    }
+
+    let tls = &tls;
+    let mut active: FuturesUnordered<_> = ready
+        .into_iter()
+        .map(|tunnel| async move {
+            let prefix = format!("Tunnel {}: ", tunnel.name);
+            if let Err(error) = tunnel.listeners.run(tls, &tunnel.token, &prefix).await {
+                eprintln!("{prefix}listener stopped: {error}");
+            }
+        })
+        .collect();
+    while active.next().await.is_some() {}
+    Err("all configured tunnel listeners stopped".into())
+}
+
+struct ReadyTunnel<'a> {
+    name: &'a str,
+    token: Vec<u8>,
+    listeners: Listeners,
+}
+
+async fn start_tunnel<'a>(
+    tunnel: &'a config::Tunnel,
+    directory: &Path,
+    ready: &[ReadyTunnel<'_>],
+) -> Result<ReadyTunnel<'a>> {
+    let (agent, tcp) = tunnel.listeners()?;
+    if agent == tcp && agent.port() != 0 {
+        return Err(format!("Agent and TCP listeners both request {agent}").into());
+    }
+    for (role, address) in [("Agent", agent), ("TCP", tcp)] {
+        if let Some(owner) = ready.iter().find(|owner| owner.listeners.contains(address)) {
+            return Err(format!(
+                "{role} listener {address} conflicts with tunnel {}",
+                owner.name
+            )
+            .into());
+        }
+    }
+    let token = tunnel.read_token(directory)?;
+    if let Some(owner) = ready
+        .iter()
+        .find(|owner| bool::from(owner.token.ct_eq(&token)))
+    {
+        return Err(format!("credential matches tunnel {}", owner.name).into());
+    }
+    let listeners = Listeners::bind(agent, tcp).await?;
+    Ok(ReadyTunnel {
+        name: &tunnel.name,
+        token,
+        listeners,
+    })
+}
+
+struct Listeners {
+    agent: TcpListener,
+    tcp: TcpListener,
+    agent_address: SocketAddr,
+    tcp_address: SocketAddr,
+}
+
+impl Listeners {
+    async fn bind(agent: SocketAddr, tcp: SocketAddr) -> Result<Self> {
+        let agent_listener = TcpListener::bind(agent)
+            .await
+            .context(&format!("bind Agent listener {agent}"))?;
+        let tcp_listener = TcpListener::bind(tcp)
+            .await
+            .context(&format!("bind TCP listener {tcp}"))?;
+        Ok(Self {
+            agent_address: agent_listener.local_addr()?,
+            tcp_address: tcp_listener.local_addr()?,
+            agent: agent_listener,
+            tcp: tcp_listener,
+        })
+    }
+
+    fn contains(&self, address: SocketAddr) -> bool {
+        address == self.agent_address || address == self.tcp_address
+    }
+
+    async fn run(self, tls: &TlsAcceptor, token: &[u8], log_prefix: &str) -> Result<()> {
+        let Self {
+            agent,
+            tcp,
+            agent_address,
+            tcp_address,
+        } = self;
+        eprintln!("{log_prefix}Agent listener: {agent_address}");
+        eprintln!("{log_prefix}TCP listener: {tcp_address}");
+
+        loop {
+            let ws = tokio::select! {
+                result = accept_authenticated(&agent, tls, token, log_prefix) => result?,
+                result = reject_connections(&tcp) => return result.context("accept TCP without Agent"),
+            };
+            eprintln!("{log_prefix}Agent authenticated");
+            let result = tokio::select! {
+                result = session::run(ws, session::Side::Server(&tcp, log_prefix)) => result,
+                result = reject_connections(&agent) => return result.context("accept second Agent"),
+            };
+            if let Err(error) = result {
+                eprintln!("{log_prefix}Agent session ended: {error}");
+            }
+        }
+    }
+}
+
+async fn reject_connections(listener: &TcpListener) -> std::io::Result<()> {
+    loop {
+        drop(listener.accept().await?);
+    }
+}

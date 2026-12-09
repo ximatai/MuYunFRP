@@ -8,7 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
-use crate::Outgoing;
+use crate::session::Outgoing;
 
 pub(crate) struct Dispatch {
     incoming: mpsc::Sender<Incoming>,

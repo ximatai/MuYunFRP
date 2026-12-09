@@ -1,6 +1,6 @@
 # MuYunFRP Rust 开发版
 
-当前开发版通过一条 WSS 连接转发一个 TCP 入口。Server 同时接受一个已鉴权的 Agent，Agent 为每条转发连接拨号到同一个 TCP 目标。两个 Server 监听地址和 Agent 的 TCP 目标都必须是显式回环地址。Agent 默认直连回环地址，也可以显式选择 [Nginx 公网 WSS 入口](docs/public-pilot.md)。Server 等待下一次 Agent 连接。默认情况下，Agent 在传输中断后退出，由操作者重新运行。
+每条隧道通过一条 WSS 连接转发一个 TCP 入口。Server 可以从 TOML 文件启动多条命名隧道，也支持用位置参数启动单条隧道。每条隧道同时接受一个已鉴权的 Agent，Agent 为每条转发连接拨号到自己的 TCP 目标。Server 的监听地址和 Agent 的 TCP 目标都必须是显式回环地址。Agent 默认直连回环地址，也可以显式选择 [Nginx 公网 WSS 入口](docs/public-pilot.md)。Server 等待下一次 Agent 连接。默认情况下，Agent 在传输中断后退出，由操作者重新运行。
 
 | 路径 | 职责 |
 | --- | --- |
@@ -75,6 +75,55 @@ target/debug/muyun-frp-agent --reconnect 127.0.0.1:18080 localhost 127.0.0.1:180
 
 每次只执行一个连接与鉴权尝试，每次握手仍以 10 秒为限。临时传输错误按 250 毫秒起步的指数退避重试，间隔最多 4 秒。已鉴权的会话持续至少 10 秒后，下一次重试的间隔恢复到 250 毫秒。Agent 在日志中记录失败阶段和下次重试间隔。token 或协议版本被拒绝，以及证书校验失败时，进程报告原因并退出。重连前会关闭旧会话里的 TCP 流，业务客户端须重新连接。
 
+## 在同一个 Server 启动多条隧道
+
+将以下内容保存为 `tunnels.toml`。示例复用上面的证书生成方式，把 `server.pem`、`server.key` 和供 Agent 使用的 `ca.pem` 放在该文件旁。准备两个本机 TCP 目标，分别监听 `127.0.0.1:18082` 和 `127.0.0.1:18092`。
+
+```toml
+cert = "server.pem"
+key = "server.key"
+
+[[tunnels]]
+name = "alpha"
+agent_listen = "127.0.0.1:18080"
+tcp_listen = "127.0.0.1:18081"
+token_env = "MUYUN_FRP_ALPHA_TOKEN"
+
+[[tunnels]]
+name = "beta"
+agent_listen = "127.0.0.1:18090"
+tcp_listen = "127.0.0.1:18091"
+token_file = "beta.token"
+```
+
+在包含配置和证书的目录生成凭据。路径相对于 TOML 所在目录解析，每条隧道通过 `token_env` 或 `token_file` 二选一读取独立的 1 至 256 字节 token。文件使用原始字节，换行也算在内。Agent 仍从 `MUYUN_FRP_TOKEN` 读取对应的值。
+
+```sh
+umask 077
+MUYUN_FRP_ALPHA_TOKEN="$(openssl rand -hex 32)"
+export MUYUN_FRP_ALPHA_TOKEN
+printf '%s' "$(openssl rand -hex 32)" > beta.token
+```
+
+在 `rust/` 下启动以下进程。把 `config_dir` 设为配置和证书所在的目录，并让启动 Server 的终端继承上述环境变量。
+
+```sh
+target/debug/muyun-frp-server --config "$config_dir/tunnels.toml" &
+
+MUYUN_FRP_TOKEN="$MUYUN_FRP_ALPHA_TOKEN" target/debug/muyun-frp-agent --reconnect \
+  127.0.0.1:18080 localhost 127.0.0.1:18082 "$config_dir/ca.pem" &
+
+MUYUN_FRP_TOKEN="$(cat "$config_dir/beta.token")" target/debug/muyun-frp-agent --reconnect \
+  127.0.0.1:18090 localhost 127.0.0.1:18092 "$config_dir/ca.pem" &
+```
+
+看到两条隧道各自报告 `Agent authenticated` 后，分别连接 `127.0.0.1:18081` 和 `127.0.0.1:18091` 检查各自的目标。Server 日志以 `Tunnel alpha:` 或 `Tunnel beta:` 标识监听地址、鉴权、会话和转发错误。两条隧道共享 Server 的 TLS 证书，分别管理监听、凭据、Agent 会话和流。端口设为 `0` 时，由系统分配并在启动日志中给出实际地址。
+
+- 配置文件无法读取、TOML 或字段结构错误、缺少隧道、名称缺失或无效，以及共享 TLS 配置错误会使 Server 退出。名称允许 1 至 64 个 ASCII 字母、数字、连字符或下划线，区分大小写。
+- 重复名称的条目均跳过。按文件顺序启动，先成功启动的隧道保留监听地址和凭据。后续隧道出现监听地址冲突或 token 值重复时跳过，并报告已有隧道名。
+- 地址或凭据无效、端口被占用等启动问题仅影响对应隧道。第二个监听绑定失败时立即关闭第一个监听。只要有一条隧道成功启动，Server 就继续运行。全部启动失败时返回非零退出码。
+- 修改配置或释放受占用的端口后，通过重启 Server 重新加载整份文件。重启会关闭现有连接，带 `--reconnect` 的 Agent 会重新连接，业务客户端需重新建立 TCP 连接。
+
 ## 自动验收
 
 在 `rust/` 下执行。Smoke 脚本使用系统分配的端口，在临时目录生成证书及合成数据，启动 Cargo 实际构建的两个二进制。
@@ -86,11 +135,14 @@ cargo test --locked --workspace
 cargo build --locked --workspace
 python3 server/tests/run_local_smoke.py
 python3 -B server/tests/run_session_recovery.py
+python3 -B server/tests/run_multi_tunnel.py
 ```
 
 脚本断言错误 token、未知 CA 和错误证书名称会被拒绝，第二个 Agent 无法加入已占用的会话。它验证目标拨号失败后可以继续开流，检查 32 条并发流的接纳上限，并在第三条流因目标停读而积压时验证另外两条流的完整请求、响应和 TCP 半关闭。慢目标恢复后校验已发送的全部字节。两次进程终止分别验证 Server 关闭业务客户端连接和 Agent 关闭目标连接。Runtime 测试还用可控时钟及回环代理验证空闲探测、错误 Pong、写入期限和无 FIN/RST 的双向阻断。
 
 重连脚本使用实际二进制及本地 TCP 代理，验证 Agent 先启动、退避至上限后连上后启动的 Server。代理在保持 TCP 套接字打开的同时暂停双向转发，脚本确认两端关闭旧流，随后恢复代理并用同一个 Agent 进程完成新的转发。脚本也验证了传输直接关闭后的恢复。
+
+多隧道脚本使用同一个 Server 和两个 Agent，验证凭据隔离、两条独立转发路径、拨号失败和 Agent 断开时的隔离，以及同一配置重启。它还覆盖重复名称、监听与凭据冲突、外部占用端口时释放已绑定的监听，以及解析失败时不输出 token。
 
 Nginx 试点验收另需 `nginx` 和 `curl`。脚本把 [Nginx 示例](docs/nginx-pilot.conf) 渲染到临时目录内，用回环端口检查 Agent 来源准入、两段 TLS、域名和 Upgrade、HTTPS 双向转发、目标拨号失败，以及经 Nginx 502 自动重连。
 
@@ -102,12 +154,12 @@ python3 -B server/tests/run_nginx_pilot.py
 
 - Agent 通过 TLS 校验证书链及名称，再通过 WSS 发送带有实验版标识 `MuYunFRP-local/1` 的鉴权消息。Server 在允许开流前校验版本和 token。握手最长 10 秒。
 - Server 按会话内递增的 32 位 ID 开流，Agent 返回目标拨号结果。Agent 拨号设有 5 秒超时，Server 的开流应答计时器为 10 秒。开流应答计时从本地接纳开始，WSS 写端拥塞期间仍处理入站帧、开流期限和本地取消。开流、数据、额度、FIN 和重置各使用一条二进制 WebSocket 消息。流结束后不复用 ID。
-- 两端各允许 32 条开流中或活跃的 TCP 流。每条流的每个方向有 4 帧额度，每帧最多 16 KiB，即每流每方向 64 KiB、活动流每方向合计 2 MiB。写入目标 TCP 套接字后才归还额度。FIN 排在该方向的数据之后，反方向可继续转发。
+- 每条会话的两端各允许 32 条开流中或活跃的 TCP 流。每条流的每个方向有 4 帧额度，每帧最多 16 KiB，即每流每方向 64 KiB、活动流每方向合计 2 MiB。写入目标 TCP 套接字后才归还额度。FIN 排在该方向的数据之后，反方向可继续转发。
 - 每端的 WSS 发送 FIFO 有 352 个消息槽。DATA、CREDIT 和 FIN 合计最多占 288 个槽，为开流及重置信令留出 64 个槽。排队 DATA 载荷最多 4.5 MiB，另有 1 条写入中的消息。帧头、流内读缓冲和等候入队的数据、TLS 与内核缓冲另计。控制消息入队只表示本地已处理，实际送达取决于 WSS 写端恢复和对端读取。
 - 拨号或 TCP 转发失败时关闭对应流。如果发送队列已满且需要新入队的控制消息，会话立即结束。WSS 单条消息发送及 flush 在 10 秒内未完成，或检测到传输中断时，也结束会话并释放其队列、TCP 套接字和待完成的拨号。
 - 鉴权后两端都使用标准 WebSocket Ping/Pong 检测半开连接。首次 Ping 在会话启动 20 秒后调度，此后从上一条 Ping 写入并 flush 完成起间隔 20 秒。到调度时间起 10 秒内须完成 Ping 写入及 flush，写入完成后 10 秒内须收到载荷匹配的 Pong。Ping 使用单独的发送槽，在当前消息写完后优先发送，应用消息仍按 FIFO 顺序发送。任一探测期限超时会释放整个会话。该探测仅检查 WSS，业务 TCP 流的空闲和停读不影响探测。
 
-本轮范围是单隧道、单目标、单活跃 Agent。隔离回环验证覆盖直连和 Nginx 双入口。真实公网接入、受控 RTT 和丢包、长期运行与高并发容量仍待验收。管理 API 和配置持久化留待后续开发。
+每条隧道连接单一 TCP 目标并允许一个活跃 Agent。隔离回环验证覆盖直连和 Nginx 双入口。多隧道配置在 Server 启动时加载，管理 API 和动态更新留待后续开发。真实公网多隧道接入、受控 RTT 和丢包、长期运行与高并发容量仍待验收。
 
 ## 独立评审
 

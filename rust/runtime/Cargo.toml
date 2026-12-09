@@ -9,9 +9,11 @@ bytes = "1"
 futures-util.workspace = true
 muyun-frp-protocol = { path = "../protocol" }
 subtle = "2"
+serde = { version = "1", features = ["derive"] }
 tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
+toml = { version = "0.8", default-features = false, features = ["parse"] }
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }

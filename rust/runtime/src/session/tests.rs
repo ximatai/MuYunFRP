@@ -173,11 +173,10 @@ impl ServerSession {
         let address = listener.local_addr()?;
         let (peer, runtime, gate) = wss_pair().await?;
         let (outgoing, queue) = Outgoing::channel(TEST_RELAY_SLOTS, TEST_QUEUE);
-        let session = Session::new(outgoing.clone());
-        let task =
-            tokio::spawn(
-                async move { drive(runtime, Side::Server(&listener), session, queue).await },
-            );
+        let session = Session::new(outgoing.clone(), "");
+        let task = tokio::spawn(async move {
+            drive(runtime, Side::Server(&listener, ""), session, queue).await
+        });
         Ok(Self {
             peer,
             gate,
@@ -363,7 +362,7 @@ async fn reset_reaps_connected_dial_before_it_can_attach() -> Result<()> {
         let target = TcpListener::bind(("127.0.0.1", 0)).await?;
         let address = target.local_addr()?;
         let (outgoing, mut queue) = Outgoing::channel(RELAY_QUEUE, SEND_QUEUE);
-        let mut session = Session::new(outgoing);
+        let mut session = Session::new(outgoing, "");
         let (established, release) = hold_connected_dial(&mut session, address)?;
         let mut accepted = tokio::select! {
             _ = session.work.next() => panic!("dial completed before release"),
@@ -428,7 +427,7 @@ async fn websocket_close_reaps_connected_dial_before_next_session_reuses_id() ->
         let address = target.local_addr()?;
         let (mut old_peer, runtime, _) = wss_pair().await?;
         let (outgoing, queue) = Outgoing::channel(RELAY_QUEUE, SEND_QUEUE);
-        let mut session = Session::new(outgoing);
+        let mut session = Session::new(outgoing, "");
         let (established, release) = hold_connected_dial(&mut session, address)?;
         let old = tokio::spawn(drive(runtime, Side::Agent(address), session, queue));
 
@@ -593,7 +592,7 @@ async fn quiet_tcp_proxy_partition_reaps_both_sessions_and_their_streams() -> Re
         let (agent_ws, server_ws) = tokio::try_join!(connect, accept)?;
         let address = tcp.local_addr()?;
         let agent_task = tokio::spawn(run(agent_ws, Side::Agent(target.local_addr()?)));
-        let server_task = tokio::spawn(async move { run(server_ws, Side::Server(&tcp)).await });
+        let server_task = tokio::spawn(async move { run(server_ws, Side::Server(&tcp, "")).await });
 
         let mut client = TcpStream::connect(address).await?;
         let mut upstream = target.accept().await?.0;
