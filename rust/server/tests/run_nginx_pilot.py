@@ -89,7 +89,8 @@ def run(bin_dir, directory, nginx_bin):
         def start_nginx(config):
             (directory / "pilot.conf").write_text(
                 'error_log stderr notice;\npid nginx.pid;\nevents {}\nhttp {\n'
-                "log_format pilot '$http_host $ssl_server_name $status';\n"
+                "log_format pilot '$http_host $ssl_server_name $status "
+                "$remote_addr $upstream_addr $upstream_status';\n"
                 "access_log access.log pilot;\n"
                 "client_body_temp_path client_body;\nproxy_temp_path proxy;\n"
                 "fastcgi_temp_path fastcgi;\nuwsgi_temp_path uwsgi;\nscgi_temp_path scgi;\n"
@@ -131,6 +132,35 @@ def run(bin_dir, directory, nginx_bin):
                 directory, password,
             )
 
+        # The shipped policy denies upgrades until an Agent source is configured.
+        nginx = start_nginx(example)
+        rejected = start_agent("--reconnect")
+        rejected.expect("Agent: WebSocket handshake: HTTP error: 403")
+        assert rejected.process.wait(timeout=TIMEOUT) != 0
+        nginx.stop()
+
+        # A claimed source in a client header cannot match an active source rule.
+        nginx = start_nginx(example.replace("# allow 192.0.2.10;", "allow 192.0.2.10;"))
+        status = subprocess.run(
+            ["curl", "--silent", "--show-error", "--noproxy", "*",
+             "--max-time", str(TIMEOUT), "--cacert", "ca.pem",
+             "--resolve", f"localhost:{edge_port}:127.0.0.1",
+             "--header", "Connection: Upgrade", "--header", "Upgrade: websocket",
+             "--header", "Sec-WebSocket-Version: 13",
+             "--header", "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+             "--header", "X-Forwarded-For: 192.0.2.10",
+             "--output", "response", "--write-out", "%{http_code}",
+             f"https://localhost:{edge_port}/"],
+            cwd=directory, check=True, capture_output=True, timeout=15,
+        ).stdout
+        assert status == b"403", (status, nginx.output)
+        nginx.stop()
+        access = (directory / "access.log").read_text().splitlines()
+        denied = [line for line in access if line.startswith(f"localhost:{edge_port} localhost 403 ")]
+        assert denied == [f"localhost:{edge_port} localhost 403 127.0.0.1 - -"] * 2, access
+        print("Verified default denial and forged source rejection, without upstream attempts")
+
+        example = example.replace("# allow 192.0.2.10;", "allow 127.0.0.1;")
         for config, stage, upstream_error in (
             (example.replace("proxy_ssl_name rust-agent.internal", "proxy_ssl_name wrong.internal"),
              "Agent: WebSocket handshake: HTTP error: 502", "certificate does not match"),
@@ -184,8 +214,11 @@ def run(bin_dir, directory, nginx_bin):
         primary.stop()
         nginx.stop()
         access = (directory / "access.log").read_text().splitlines()
-        assert f"localhost:{edge_port} localhost 101" in access, access
-        assert f"app.example.test:{edge_port} app.example.test 200" in access, access
+        assert f"localhost:{edge_port} localhost 101 127.0.0.1 {agent_address} 101" in access, access
+        assert (
+            f"app.example.test:{edge_port} app.example.test 200 127.0.0.1 {business_address} 200"
+            in access
+        ), access
         print("Verified WebSocket Host, TLS SNI, 101 upgrade, and reconnection through Nginx 502")
 
 

@@ -17,7 +17,9 @@ Server 和 Nginx 部署在同一台主机上。示例使用两个 HTTPS 虚拟�
      /path/to/rust-server-fullchain.pem /path/to/rust-server-key.pem
    ```
 
-3. 将 [Nginx 示例](nginx-pilot.conf) 放入 `http` 块包含的配置目录，替换域名、证书路径和回环端口。确认 `proxy_ssl_trusted_certificate` 指向 Rust Server 的签发 CA 文件。执行 `nginx -t`，通过后再重载。头部转发与上游证书校验指令见 [Nginx WebSocket 代理](https://nginx.org/en/docs/http/websocket.html) 和 [Nginx HTTP 代理模块](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)。
+3. 将 [Nginx 示例](nginx-pilot.conf) 放入 `http` 块包含的配置目录，替换域名、证书路径和回环端口。确认 `proxy_ssl_trusted_certificate` 指向 Rust Server 的签发 CA 文件。在 Agent 入口的 `deny all;` 前添加已知 Agent 出口的 IP 或 CIDR。模板中的 `allow` 示例处于注释状态，填写有效规则前，所有来源的升级请求都会被拒绝。核对来源规则和业务访问策略后执行 `nginx -t`，通过后再重载。[Nginx 来源规则](https://nginx.org/en/docs/http/ngx_http_access_module.html) · [WebSocket 代理](https://nginx.org/en/docs/http/websocket.html) · [上游 TLS 配置](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)
+
+   直连 Nginx 时，以 Nginx 实际看到的连接来源为准。前面还有代理时，仅在能限定提供地址信息的可信代理，且能确认代理会清洗客户端自填的转发头或提供可信来源链时，才使用 Nginx real IP 恢复来源。检查生效的 `set_real_ip_from` 仅覆盖这些可信代理，禁止直接以客户端自填的 `X-Forwarded-For` 做准入。无法验证来源时，使用仅允许试点 Agent 访问的专用隔离入口。[Nginx real IP 配置](https://nginx.org/en/docs/http/ngx_http_realip_module.html)
 4. 在目标服务所在主机启动 Agent。最后一个参数是验证 **公网 Agent 入口**证书所需的 PEM CA bundle。
 
    ```sh
@@ -32,7 +34,7 @@ Server 和 Nginx 部署在同一台主机上。示例使用两个 HTTPS 虚拟�
 | 检查点 | 操作与可取得的证据 |
 | --- | --- |
 | 公网业务 HTTPS 入口 | 从外部对 `https://app.example.test/<health-path>` 发实际业务健康请求，核对应用的预期状态及响应内容，并对照 Nginx 访问和错误日志。TLS 或域名路由出错时先查入口。收到 HTTP 502 时继续查会话和目标。拿到预期业务响应可确认此次请求的三段链路。 |
-| Agent 会话 | 在运行中的 Server 和 Agent 日志里对照本次启动或最近一次重连的 `Agent authenticated`，并查看其后的 `Agent session ended`、`Agent reconnect` 或退出信息。Agent 握手阶段报告 DNS、TCP、TLS、WebSocket 或鉴权错误。若收到 Nginx 502，查 Nginx 错误日志中的回环连接和上游证书验证结果。鉴权日志只代表当时成功，需结合当前进程及新业务请求判断。检查期间使用现有会话。 |
+| Agent 会话 | 在运行中的 Server 和 Agent 日志里对照本次启动或最近一次重连的 `Agent authenticated`，并查看其后的 `Agent session ended`、`Agent reconnect` 或退出信息。Agent 握手阶段报告 DNS、TCP、TLS、WebSocket 或鉴权错误。升级请求收到 Nginx 403 时，核对访问日志中 Nginx 用于准入的来源和允许规则。若收到 Nginx 502，查 Nginx 错误日志中的回环连接和上游证书验证结果。鉴权日志只代表当时成功，需结合当前进程及新业务请求判断。检查期间使用现有会话。 |
 | Agent 到业务目标 | 在 Agent 主机用同一路径直探 `http://127.0.0.1:18082/<health-path>`，必要时带业务 Host。再发一次公网请求，核对 Agent 的 `stream …: target dial:`、Server 的 `Agent rejected target connection` 和目标访问日志。目标实际收到请求且内容匹配可证实转发到达。 |
 
 示例请求，使用业务实际提供的健康路径和对应的 CA bundle。
@@ -43,4 +45,4 @@ curl --fail --show-error --cacert /path/to/app-edge-ca.pem \
 curl --fail --show-error -H 'Host: app.example.test' http://127.0.0.1:18082/health
 ```
 
-业务入口示例转发 HTTP 和支持 Upgrade 的 WebSocket。保留应用自己的访问控制，启用公网业务入口前核对试点域名实际公开的路径。下一步是在独立试点域名上用一条真实业务并行验证，之后按[迁移与上线验收](migration.md)演练切换和回滚。
+业务入口示例转发 HTTP 和支持 Upgrade 的 WebSocket。Agent token 仅校验隧道会话。启用试点业务入口前，核对域名公开的路径，并由应用实施访问控制，或在业务入口添加独立的试点来源限制。下一步是在独立试点域名上用一条真实业务并行验证，之后按[迁移与上线验收](migration.md)演练切换和回滚。
