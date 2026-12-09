@@ -324,6 +324,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "muyun-frp-protocol",
+ "rcgen",
  "subtle",
  "tokio",
  "tokio-rustls",

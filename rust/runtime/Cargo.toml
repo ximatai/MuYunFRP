@@ -12,3 +12,7 @@ subtle = "2"
 tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+tokio = { workspace = true, features = ["test-util"] }

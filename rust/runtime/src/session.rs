@@ -253,3 +253,6 @@ pub(crate) async fn run<T: AsyncRead + AsyncWrite + Unpin>(
         result = dispatch => result,
     }
 }
+
+#[cfg(test)]
+mod tests;
