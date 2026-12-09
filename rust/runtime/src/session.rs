@@ -265,17 +265,16 @@ pub(crate) async fn run<T: AsyncRead + AsyncWrite + Unpin>(
     side: Side<'_>,
 ) -> Result<()> {
     let (outgoing, queue) = Outgoing::channel(RELAY_QUEUE, SEND_QUEUE);
-    run_with_queue(ws, side, outgoing, queue).await
+    drive(ws, side, Session::new(outgoing), queue).await
 }
 
-async fn run_with_queue<T: AsyncRead + AsyncWrite + Unpin>(
+async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
     ws: WebSocketStream<T>,
     side: Side<'_>,
-    outgoing: Outgoing,
+    mut session: Session,
     mut queue: mpsc::Receiver<Queued>,
 ) -> Result<()> {
     let (mut writer, mut reader) = ws.split();
-    let mut session = Session::new(outgoing);
 
     let write = async {
         while let Some(Queued {

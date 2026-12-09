@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 use futures_util::task::AtomicWaker;
 use rcgen::CertifiedKey;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 use tokio_rustls::rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
 use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
@@ -189,10 +189,11 @@ impl ServerSession {
         let address = listener.local_addr()?;
         let (peer, runtime, gate) = wss_pair().await?;
         let (outgoing, queue) = Outgoing::channel(TEST_RELAY_SLOTS, TEST_QUEUE);
-        let sender = outgoing.clone();
-        let task = tokio::spawn(async move {
-            run_with_queue(runtime, Side::Server(&listener), sender, queue).await
-        });
+        let session = Session::new(outgoing.clone());
+        let task =
+            tokio::spawn(
+                async move { drive(runtime, Side::Server(&listener), session, queue).await },
+            );
         Ok(Self {
             peer,
             gate,
@@ -379,17 +380,7 @@ async fn reset_reaps_connected_dial_before_it_can_attach() -> Result<()> {
         let address = target.local_addr()?;
         let (outgoing, mut queue) = Outgoing::channel(RELAY_QUEUE, SEND_QUEUE);
         let mut session = Session::new(outgoing);
-        let (connected, established) = tokio::sync::oneshot::channel();
-        let (release, hold) = tokio::sync::oneshot::channel();
-
-        // Use the production dial registration, timeout and abort handle.
-        // The connect future holds the real socket until the result is released.
-        session.dial(1, async move {
-            let socket = TcpStream::connect(address).await?;
-            connected.send(()).expect("dial observer was dropped");
-            hold.await.map_err(io::Error::other)?;
-            Ok(socket)
-        })?;
+        let (established, release) = hold_connected_dial(&mut session, address)?;
         let mut accepted = tokio::select! {
             _ = session.work.next() => panic!("dial completed before release"),
             accepted = async {
@@ -422,6 +413,94 @@ async fn reset_reaps_connected_dial_before_it_can_attach() -> Result<()> {
         };
         assert!(matches!(Frame::decode(bytes)?, (2, Frame::Opened)));
         assert!(matches!(session.streams[&2].phase, Phase::Active(_)));
+        Ok(())
+    })
+    .await?
+}
+
+fn hold_connected_dial(
+    session: &mut Session,
+    address: SocketAddr,
+) -> Result<(oneshot::Receiver<()>, oneshot::Sender<()>)> {
+    let (connected, established) = oneshot::channel();
+    let (release, hold) = oneshot::channel();
+    // Use the production dial registration, timeout and abort handle.
+    // The connect future holds the real socket until the result is released.
+    session.dial(1, async move {
+        let socket = TcpStream::connect(address).await?;
+        connected.send(()).expect("dial observer was dropped");
+        hold.await.map_err(io::Error::other)?;
+        Ok(socket)
+    })?;
+    Ok((established, release))
+}
+
+#[tokio::test]
+async fn websocket_close_reaps_connected_dial_before_next_session_reuses_id() -> Result<()> {
+    // Start the guard before registering the dial so its own timeout cannot
+    // account for successful cleanup in this test.
+    timeout(DIAL_TIMEOUT, async {
+        let target = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let address = target.local_addr()?;
+        let (mut old_peer, runtime, _) = wss_pair().await?;
+        let (outgoing, queue) = Outgoing::channel(RELAY_QUEUE, SEND_QUEUE);
+        let mut session = Session::new(outgoing);
+        let (established, release) = hold_connected_dial(&mut session, address)?;
+        let old = tokio::spawn(drive(runtime, Side::Agent(address), session, queue));
+
+        established.await?;
+        let (mut old_target, _) = target.accept().await?;
+        assert!(!release.is_closed());
+        tokio::select! {
+            biased;
+            frame = receive(&mut old_peer) => panic!("pending dial produced a frame: {frame:?}"),
+            _ = std::future::ready(()) => {}
+        }
+
+        old_peer.close(None).await?;
+        assert_eq!(
+            old.await?.expect_err("expected WSS close").to_string(),
+            "WebSocket closed"
+        );
+        assert!(
+            release.send(()).is_err(),
+            "old dial result can still be delivered"
+        );
+        expect_closed(&mut old_target).await?;
+
+        let (mut peer, _, fresh) = agent_session(&target).await?;
+        send(&mut peer, 1, Frame::Open).await?;
+        assert!(matches!(receive(&mut peer).await?, (1, Frame::Opened)));
+        let (mut fresh_target, _) = target.accept().await?;
+
+        let request = bytes::Bytes::from_static(b"request on reused stream ID");
+        send(&mut peer, 1, Frame::Data(request.clone())).await?;
+        send(&mut peer, 1, Frame::Fin).await?;
+        let mut received = Vec::new();
+        fresh_target.read_to_end(&mut received).await?;
+        assert_eq!(received, request);
+        assert!(matches!(receive(&mut peer).await?, (1, Frame::Credit)));
+
+        let response = b"response on reused stream ID";
+        fresh_target.write_all(response).await?;
+        fresh_target.shutdown().await?;
+        received.clear();
+        loop {
+            match receive(&mut peer).await? {
+                (1, Frame::Data(bytes)) => {
+                    received.extend_from_slice(&bytes);
+                    send(&mut peer, 1, Frame::Credit).await?;
+                }
+                (1, Frame::Fin) => break,
+                frame => panic!("unexpected frame from fresh session: {frame:?}"),
+            }
+        }
+        assert_eq!(received, response);
+        peer.close(None).await?;
+        assert_eq!(
+            fresh.await?.expect_err("expected WSS close").to_string(),
+            "WebSocket closed"
+        );
         Ok(())
     })
     .await?
