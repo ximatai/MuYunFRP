@@ -68,6 +68,15 @@ jobs:
             "target/$RELEASE_TARGET/release/muyun-frp-agent" "$stage/"
           install -m 644 ../LICENSE README.md "$stage/"
           install -m 644 docs/*.md docs/nginx-pilot.conf "$stage/docs/"
+          # Link to the checked-out source for references outside the archive.
+          source_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA"
+          sed -i "s|(\.\./\.\./docs/protocol\.md)|($source_url/docs/protocol.md)|" \
+            "$stage/docs/architecture.md"
+          sed -i \
+            -e "s|(\.\./server/tests/transport-comparison\.md)|($source_url/rust/server/tests/transport-comparison.md)|" \
+            -e "s|(\.\./server/tests/support/dynamic_streams\.rs)|($source_url/rust/server/tests/support/dynamic_streams.rs)|" \
+            -e "s|(\.\./runtime/src/session/tests\.rs)|($source_url/rust/runtime/src/session/tests.rs)|" \
+            "$stage/docs/transport-proposal.md"
           tar -czf "$RUNNER_TEMP/dist/$package.tar.gz" -C "$RUNNER_TEMP" "$package"
           (cd "$RUNNER_TEMP/dist" && sha256sum "$package.tar.gz" > SHA256SUMS)
           echo "name=$package" >> "$GITHUB_OUTPUT"
