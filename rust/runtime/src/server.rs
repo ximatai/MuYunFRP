@@ -63,7 +63,7 @@ async fn accept_authenticated(
 const USAGE: &str = "usage: muyun-frp-server <agent-listen> <tcp-listen> <cert-pem> <key-pem>
        muyun-frp-server --config <file.toml>
        muyun-frp-server status --socket <path> [tunnel]
-       muyun-frp-server check --socket <path> <tunnel> [--http-path </path>]";
+       muyun-frp-server check --socket <path> <tunnel> [--http-path </path> [--http-host <host[:port]>]]";
 
 pub async fn server(args: impl Iterator<Item = OsString>) -> Result<()> {
     launch(&args.collect::<Vec<_>>()).await

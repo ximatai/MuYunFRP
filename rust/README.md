@@ -168,6 +168,8 @@ target/debug/muyun-frp-server check --socket "$config_dir/admin/frp.sock" alpha
 target/debug/muyun-frp-server check --socket "$config_dir/admin/frp.sock" alpha --http-path /health
 ```
 
+业务按 HTTP Host 路由时，在同一个 check 上加 `--http-host app.example.test`。Host 支持 DNS 名称、IPv4 地址或方括号包裹的 IPv6 地址，可带数字端口。省略时，Host 使用入口实际监听的地址和端口。这个值仅写入请求的 Host 头，拨号仍使用该隧道已配置的地址。
+
 Server 通过该隧道实际监听的 TCP 入口发一次 HTTP GET，最多等待 2 秒，只取最多 1024 字节内的 HTTP 状态行。收到 2xx 表示这次请求通过隧道得到了对应响应。其他响应和超时会报告失败，重定向不会跟随。探测在读到状态行或到期时主动中止专用连接，触发现有转发流的重置。返回状态行后仍在发送的响应正文可能被截断。探测结果只输出 HTTP 状态码或探测错误。省略 `--http-path` 时只查询状态，目标标为未验证。普通 TCP 建连只能说明连接到了业务入口。
 
 | 退出码 | 含义 |

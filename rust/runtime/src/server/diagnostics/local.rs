@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -19,7 +19,8 @@ const TRANSACTION_LIMIT: Duration = Duration::from_secs(4);
 const QUERY_LIMIT: Duration = Duration::from_secs(6);
 const PROBE_LIMIT: Duration = Duration::from_secs(2);
 const MAX_PATH: usize = 1024;
-const MAX_COMMAND: u64 = (MAX_PATH + 80) as u64;
+const MAX_HOST: usize = 260; // A 253-byte DNS name, trailing dot and :65535.
+const MAX_COMMAND: u64 = (MAX_PATH + MAX_HOST + 80) as u64;
 const MAX_STATUS_LINE: u64 = 1024;
 
 pub(in crate::server) struct Endpoint {
@@ -126,6 +127,21 @@ pub(in crate::server) async fn query(args: &[OsString]) -> Result<u8> {
                 {
                     (socket, format!("check {name} {path}\n"))
                 }
+                (
+                    Some("check"),
+                    Some(
+                        [name, "--http-path", path, "--http-host", host]
+                        | [name, "--http-host", host, "--http-path", path],
+                    ),
+                ) => {
+                    if !valid_name(name) || !valid_http_path(path) {
+                        return Err("invalid tunnel name or HTTP path; use an origin-form path such as /health".into());
+                    }
+                    if !valid_http_host(host) {
+                        return Err("invalid HTTP Host; use a DNS name, IPv4 address or bracketed IPv6 address with optional port".into());
+                    }
+                    (socket, format!("check {name} {path} {host}\n"))
+                }
                 (Some("check"), Some([_, "--http-path", _])) => {
                     return Err(
                         "invalid tunnel name or HTTP path; use an origin-form path such as /health"
@@ -166,25 +182,31 @@ async fn respond(mut stream: UnixStream, statuses: &BTreeMap<&str, Status>) -> i
         .take(MAX_COMMAND)
         .read_line(&mut request)
         .await?;
-    let mut fields = request.strip_suffix('\n').unwrap_or_default().split(' ');
+    let mut fields = request
+        .strip_suffix('\n')
+        .unwrap_or_default()
+        .splitn(5, ' ');
     let verb = fields.next();
     let name = fields.next();
     let path = fields.next();
-    let (code, report) = match (verb, name, path, fields.next()) {
-        (Some("status"), None, None, None) => {
+    let host = fields.next();
+    let (code, report) = match (verb, name, path, host, fields.next()) {
+        (Some("status"), None, None, None, None) => {
             let mut report = String::new();
             for (name, status) in statuses {
                 writeln!(report, "{}", status_line(name, status)).unwrap();
             }
             (0, report)
         }
-        (Some("status" | "check"), Some(name), path, None)
-            if valid_name(name) && path.is_none_or(valid_http_path) =>
+        (Some("status" | "check"), Some(name), path, host, None)
+            if valid_name(name)
+                && path.is_none_or(valid_http_path)
+                && host.is_none_or(valid_http_host)
+                && (verb == Some("check") || path.is_none()) =>
         {
             match statuses.get(name) {
-                Some(status) if verb == Some("check") => check(name, status, path).await,
-                Some(status) if path.is_none() => (0, format!("{}\n", status_line(name, status))),
-                Some(_) => (2, "Invalid diagnostics request\n".into()),
+                Some(status) if verb == Some("check") => check(name, status, path, host).await,
+                Some(status) => (0, format!("{}\n", status_line(name, status))),
                 None => (2, format!("Unknown tunnel: {name}\n")),
             }
         }
@@ -226,7 +248,12 @@ fn status_line(name: &str, status: &Status) -> String {
     )
 }
 
-async fn check(name: &str, status: &Status, path: Option<&str>) -> (u8, String) {
+async fn check(
+    name: &str,
+    status: &Status,
+    path: Option<&str>,
+    host: Option<&str>,
+) -> (u8, String) {
     let (event, _) = *status.change.lock().unwrap();
     let mut report = format!("{name}:\n");
     let entry = match (&status.listeners, event) {
@@ -263,7 +290,9 @@ async fn check(name: &str, status: &Status, path: Option<&str>) -> (u8, String) 
         report.push_str("  Probe: could not connect to TCP entry\n  Target: unverified\n");
         return (1, report);
     };
-    let code = match timeout_at(deadline, probe(stream, tcp, path)).await {
+    let default_host = tcp.to_string();
+    let code = match timeout_at(deadline, probe(stream, path, host.unwrap_or(&default_host))).await
+    {
         Ok(Ok(status @ 200..=299)) => {
             writeln!(report, "  Target: HTTP {status} through tunnel").unwrap();
             0
@@ -293,6 +322,51 @@ fn valid_http_path(path: &str) -> bool {
             .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'#' | b'\\'))
 }
 
+fn valid_http_host(host: &str) -> bool {
+    if host.len() > MAX_HOST {
+        return false;
+    }
+    let port = if let Some(literal) = host.strip_prefix('[') {
+        let Some((ip, suffix)) = literal.split_once(']') else {
+            return false;
+        };
+        if ip.parse::<Ipv6Addr>().is_err() {
+            return false;
+        }
+        if suffix.is_empty() {
+            None
+        } else if let Some(port) = suffix.strip_prefix(':') {
+            Some(port)
+        } else {
+            return false;
+        }
+    } else {
+        let (name, port) = host
+            .split_once(':')
+            .map_or((host, None), |(name, port)| (name, Some(port)));
+        let name = name.strip_suffix('.').unwrap_or(name);
+        if name.len() > 253 || !name.split('.').all(valid_dns_label) {
+            return false;
+        }
+        port
+    };
+    port.is_none_or(|port| {
+        port.len() <= 5
+            && port.bytes().all(|byte| byte.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|port| port > 0)
+    })
+}
+
+fn valid_dns_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    bytes.len() <= 63
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+}
+
 async fn connect_probe(tcp: SocketAddr) -> io::Result<TcpStream> {
     let socket = if tcp.is_ipv4() {
         TcpSocket::new_v4()?
@@ -307,10 +381,10 @@ async fn connect_probe(tcp: SocketAddr) -> io::Result<TcpStream> {
 
 async fn probe(
     mut stream: TcpStream,
-    tcp: SocketAddr,
     path: &str,
+    host: &str,
 ) -> std::result::Result<u16, &'static str> {
-    let request = format!("GET {path} HTTP/1.0\r\nHost: {tcp}\r\nConnection: close\r\n\r\n");
+    let request = format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     stream
         .write_all(request.as_bytes())
         .await

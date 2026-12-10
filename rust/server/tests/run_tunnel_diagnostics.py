@@ -25,6 +25,8 @@ class Target(BaseHTTPRequestHandler):
             self.wfile.write(b"HTTP/1.0 200 " + b"x" * 1024 + b"\r\n")
             return
         code = {"/health": 204, "/redirect": 302}.get(self.path, 500)
+        if self.path == "/vhost-health":
+            code = 204 if self.headers.get("Host") == "app.example.test:8443" else 404
         self.send_response(code, self.server.synthetic_secret)
         if code == 302:
             self.send_header("Location", "/health")
@@ -164,6 +166,31 @@ def check_diagnostics(bin_dir, directory):
         assert "invalid or oversized HTTP status line" in report
         assert target.requests.get(timeout=TIMEOUT) == "/oversized"
 
+        for invalid in (
+            "", "https://app.example.test", "app.example.test/path",
+            "other@app.example.test", "app.example.test\r\nX-Extra: x",
+            "app.example.test:65536", "[::1]x", "a" * 64 + ".test",
+        ):
+            assert "invalid HTTP Host" in query(
+                2, "check", "alpha", "--http-path", "/vhost-health", "--http-host", invalid
+            )
+        query(2, "check", "alpha", "--http-host", "app.example.test")
+        with socket.socket(socket.AF_UNIX) as direct:
+            direct.settimeout(TIMEOUT)
+            direct.connect(str(endpoint))
+            direct.sendall(b"check alpha /vhost-health host\rinvalid\n")
+            assert direct.recv(1) == b"\x02"
+        assert target.requests.empty()
+        assert "Target: probe failed (HTTP 404)" in query(
+            1, "check", "alpha", "--http-path", "/vhost-health"
+        )
+        assert target.requests.get(timeout=TIMEOUT) == "/vhost-health"
+        assert "Target: HTTP 204 through tunnel" in query(
+            0, "check", "alpha", "--http-host", "app.example.test:8443", "--http-path", "/vhost-health"
+        )
+        assert target.requests.get(timeout=TIMEOUT) == "/vhost-health"
+        assert target.requests.empty()
+
         # A second launch must preserve the first Server's live socket.
         original = endpoint.stat()
         contender = start_server(stack)
@@ -258,6 +285,7 @@ def check_diagnostics(bin_dir, directory):
         assert "verify the Server is running" in query(2, "status")
 
     print("Live diagnostics distinguished bind failure, offline Agent, failed target, and healthy HTTP")
+    print("The same path returned 404 with the default Host and 204 with the business Host")
     print("A timed-out probe released its target connection with the target write half held open")
     print("Both tunnels forwarded during or after the probe, and disabled or stopped queries failed safely")
     print("Both tunnels recovered after SIGTERM and after SIGKILL with a recreated private runtime directory")

@@ -29,27 +29,38 @@ Server 和 Nginx 部署在同一台主机上。示例使用两个 HTTPS 虚拟�
 
    公网模式接受 `--wss <domain[:port]>`，路径固定为 `/`。省略端口时使用 443。Agent 将域名用于 TLS 名称校验和 SNI，WebSocket Host 包含域名及非默认端口。每次尝试均调用系统解析器，按解析器返回的地址顺序尝试 TCP，直至连接成功或达到 10 秒的总握手期限。地址更新受系统或上游 DNS 缓存影响。使用 `--reconnect` 时，解析失败、临时传输错误和网关 HTTP 502、503、504 进入原有指数退避。Agent 自身的 TLS 校验错误、重定向和明确的鉴权拒绝会终止进程。每个建连尝试都使用 TLS。原有的回环命令仍可直连 Rust Server。
 
-## 按三段检查
+## 首次接入核对
 
-| 检查点 | 操作与可取得的证据 |
+启用 [Server 本机诊断](../README.md#查询本机隧道状态) 时，在 Server 主机以运行用户身份执行 `status` 和 `check`。命令中的 `pilot`、socket 路径、业务 Host 和健康路径应与试点一致。使用已有 Agent 会话。
+
+| 检查点 | 预期结果与失败定位 |
 | --- | --- |
-| 公网业务 HTTPS 入口 | 从外部对 `https://app.example.test/<health-path>` 发实际业务健康请求，核对应用的预期状态及响应内容，并对照 Nginx 访问和错误日志。TLS 或域名路由出错时先查入口。收到 HTTP 502 时继续查会话和目标。拿到预期业务响应可确认此次请求的三段链路。 |
-| Agent 会话 | 在运行中的 Server 和 Agent 日志里对照本次启动或最近一次重连的 `Agent authenticated`，并查看其后的 `Agent session ended`、`Agent reconnect` 或退出信息。Agent 握手阶段报告 DNS、TCP、TLS、WebSocket 或鉴权错误。升级请求收到 Nginx 403 时，核对访问日志中 Nginx 用于准入的来源和允许规则。若收到 Nginx 502，查 Nginx 错误日志中的回环连接和上游证书验证结果。鉴权日志只代表当时成功，需结合当前进程及新业务请求判断。检查期间使用现有会话。 |
-| Agent 到业务目标 | 在 Agent 主机用同一路径直探 `http://127.0.0.1:18082/<health-path>`，必要时带业务 Host。再发一次公网请求，核对 Agent 的 `stream …: target dial:`、Server 的 `Agent rejected target connection` 和目标访问日志。目标实际收到请求且内容匹配可证实转发到达。 |
-
-示例请求，使用业务实际提供的健康路径和对应的 CA bundle。
+| 本机监听 | `status` 应显示 `listeners=ready` 及实际回环地址。若启动失败，查隧道配置、Server 绑定日志和端口占用。查询不可达时，核对进程和诊断 socket 路径、运行用户。 |
+| Agent 会话 | `status` 应显示 `agent=online`。离线时查 Agent 的 DNS、TCP、TLS、WebSocket 或鉴权日志，并核对 Server 的会话结束记录。Nginx 回 403 时核对准入来源和允许规则，升级回 502 时核对回环上游和证书校验。 |
+| 隧道内目标响应 | `check --http-path /health --http-host app.example.test` 应显示通过隧道返回的 HTTP 2xx。若失败，在 Agent 主机用相同路径和 Host 直查目标，并对照目标访问日志、Agent 的 `target dial` 和 Server 的 `Agent rejected target connection`。本机 check 仅通过配置的隧道检查状态码。 |
+| 公网业务 HTTPS | 从外部执行实际业务健康请求，核对预期响应和证书。若本机 check 成功而外部请求失败，查 DNS、前端证书和 Nginx 的业务虚拟主机、上游地址及 Host 转发设置。 |
 
 ```sh
+# Server 主机
+target/debug/muyun-frp-server status --socket /run/muyun-frp-pilot/frp.sock pilot
+target/debug/muyun-frp-server check --socket /run/muyun-frp-pilot/frp.sock pilot \
+  --http-path /health --http-host app.example.test
+
+# Agent 主机排查目标
+curl --fail --show-error -H 'Host: app.example.test' http://127.0.0.1:18082/health
+
+# 外部客户端检查实际 HTTPS 入口
 curl --fail --show-error --cacert /path/to/app-edge-ca.pem \
   https://app.example.test/health
-curl --fail --show-error -H 'Host: app.example.test' http://127.0.0.1:18082/health
 ```
+
+使用位置参数启动试点时，在 Server 和 Agent 日志中核对监听地址和最近一次鉴权及断线记录，再用同样的路径和 Host 请求 Server 的回环业务入口。
 
 业务入口示例转发 HTTP 和支持 Upgrade 的 WebSocket。Agent token 仅校验隧道会话。启用试点业务入口前，核对域名公开的路径，并由应用实施访问控制，或在业务入口添加独立的试点来源限制。下一步是在独立试点域名上用一条真实业务并行验证，之后按[迁移与上线验收](migration.md)演练切换和回滚。
 
 ## 本地验收与现场边界
 
-试点前置代码已通过独立架构与功能评审。本机 Nginx 用例验证了默认拒绝、伪造来源头请求不触达上游、放行后的 WSS 鉴权、两段 TLS 校验、业务 HTTPS 往返和代理 502 后的重连。两条 Rust 监听仍绑定回环。使用现有 Agent 会话执行三段检查，避免新 Agent 与原会话竞争。
+试点前置代码已通过独立架构与功能评审。本机 Nginx 用例验证了默认拒绝、伪造来源头请求不触达上游、放行后的 WSS 鉴权、两段 TLS 校验、业务 HTTPS 往返和代理 502 后的重连。两条 Rust 监听仍绑定回环。使用现有 Agent 会话执行这些检查，避免新 Agent 与原会话竞争。
 
 同一业务并行试点前，在目标主机核对实际 DNS、证书链和 Nginx 生效的来源规则，分别验证允许与拒绝来源。先用独立域名或端口发真实业务请求并记录结果，保留原 Java 入口。
 
