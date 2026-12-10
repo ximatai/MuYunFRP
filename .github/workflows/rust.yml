@@ -23,6 +23,8 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      package: ${{ steps.package.outputs.name }}
     defaults:
       run:
         shell: bash
@@ -96,3 +98,37 @@ jobs:
           name: ${{ steps.package.outputs.name }}
           path: ${{ runner.temp }}/dist/
           if-no-files-found: error
+
+  release-draft:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/rust-v')
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Download this run's verified package
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ needs.linux.outputs.package }}
+          path: ${{ runner.temp }}/dist
+      - name: Create the Rust release draft
+        shell: bash
+        working-directory: ${{ runner.temp }}/dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE: ${{ needs.linux.outputs.package }}
+        run: |
+          sha256sum --strict -c SHA256SUMS
+          tag_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$GITHUB_REF_NAME" --jq .sha)
+          if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+            echo "The Rust tag no longer points to the tested commit." >&2
+            exit 1
+          fi
+
+          printf -v notes 'Linux x86_64 Server and Agent. The archive includes installation instructions and an Nginx pilot configuration.\n\nTested commit: %s\nCI run: %s\n' \
+            "$GITHUB_SHA" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh release create "$GITHUB_REF_NAME" "$PACKAGE.tar.gz" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --draft --latest=false \
+            --title "MuYunFRP Rust ${GITHUB_REF_NAME#rust-v}" \
+            --notes "$notes"

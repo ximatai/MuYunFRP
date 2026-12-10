@@ -19,7 +19,9 @@ sha256sum -c SHA256SUMS
 tar -xzf muyun-frp-rust-*-linux-x86_64.tar.gz
 ```
 
-进入解包目录，可直接使用其中的 `./muyun-frp-server` 和 `./muyun-frp-agent`，下文从源码构建的例子对应使用 `target/debug/` 下的两个程序。Rust 候选标签使用 `rust-v<版本>`，版本须匹配 Cargo 工作区版本。标签运行仍只生成 Actions 产物，GitHub Release 由维护者在候选验收后发布。
+进入解包目录，可直接使用其中的 `./muyun-frp-server` 和 `./muyun-frp-agent`，下文从源码构建的例子对应使用 `target/debug/` 下的两个程序。
+
+Rust 发布标签使用 `rust-v<版本>`，版本须匹配 Cargo 工作区版本。推送标签后，CI 通过才会把本次验收过的压缩包和校验和附到 GitHub Release 草稿。维护者复核草稿里的包、校验和及发布说明后手动公开。Rust 首版不标为仓库的 Latest Release。
 
 ## 运行本机示例
 
