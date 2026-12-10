@@ -69,7 +69,7 @@ jobs:
           install -m 755 "target/$RELEASE_TARGET/release/muyun-frp-server" \
             "target/$RELEASE_TARGET/release/muyun-frp-agent" "$stage/"
           install -m 644 ../LICENSE README.md "$stage/"
-          install -m 644 docs/*.md docs/nginx-pilot.conf "$stage/docs/"
+          install -m 644 docs/*.md docs/nginx-*.conf "$stage/docs/"
           # Link to the checked-out source for references outside the archive.
           source_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA"
           sed -i "s|(\.\./\.\./docs/protocol\.md)|($source_url/docs/protocol.md)|" \

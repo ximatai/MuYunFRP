@@ -1,6 +1,6 @@
 # MuYunFRP Rust 开发版
 
-每条隧道通过一条 WSS 连接转发一个 TCP 入口。Server 可以从 TOML 文件启动多条命名隧道，也支持用位置参数启动单条隧道。每条隧道同时接受一个已鉴权的 Agent，Agent 为每条转发连接拨号到自己的 TCP 目标。Server 的监听地址和 Agent 的 TCP 目标都必须是显式回环地址。Agent 默认直连回环地址，也可以显式选择 [Nginx 公网 WSS 入口](docs/public-pilot.md)。Server 等待下一次 Agent 连接。默认情况下，Agent 在传输中断后退出，由操作者重新运行。
+每条隧道通过一条 WSS 连接转发一个 TCP 入口。Server 可以从 TOML 文件启动多条命名隧道，也支持用位置参数启动单条隧道。每条隧道同时接受一个已鉴权的 Agent，Agent 为每条转发连接拨号到自己配置的 TCP 目标。Server 的监听地址须为回环地址。Agent 默认只允许回环目标，也可以显式启用非回环目标。Agent 可直连回环 Server，或选择 [Nginx 公网 WSS 入口](docs/public-pilot.md)。默认情况下，Agent 在传输中断后退出，由操作者重新运行。
 
 | 路径 | 职责 |
 | --- | --- |
@@ -87,6 +87,25 @@ target/debug/muyun-frp-agent --reconnect 127.0.0.1:18080 localhost 127.0.0.1:180
 ```
 
 每次只执行一个连接与鉴权尝试，每次握手仍以 10 秒为限。临时传输错误按 250 毫秒起步的指数退避重试，间隔最多 4 秒。已鉴权的会话持续至少 10 秒后，下一次重试的间隔恢复到 250 毫秒。Agent 在日志中记录失败阶段和下次重试间隔。token 或协议版本被拒绝，以及证书校验失败时，进程报告原因并退出。重连前会关闭旧会话里的 TCP 流，业务客户端须重新连接。
+
+### 发布 SSH 等通用 TCP 服务
+
+以下例子使用一条现有 Rust 隧道。公网侧的 Server 业务监听为 `127.0.0.1:18081`，采用 [公网 WSS 试点配置](docs/public-pilot.md) 提供 Agent 接入。Agent 主机与 SSH 目标 `192.168.6.203:22` 位于可互通的内网。
+
+```sh
+./muyun-frp-agent --reconnect --allow-non-loopback-target \
+  --wss agent.example.test 192.168.6.203:22 /path/to/wss-ca.pem
+```
+
+与回环目标一样，Agent 从 `MUYUN_FRP_TOKEN` 读取该隧道的凭据。目标地址必须填写具体 IP 和非零端口，IPv6 使用 `[地址]:端口`。目标由 Agent 启动参数固定。配置后，可先在 Agent 主机直接通过 SSH 核对目标服务和身份。
+
+将 [四层入口示例](docs/nginx-tcp.conf) 纳入带 stream 代理和地址访问模块的 Nginx 1.21.4 或更新版本的 `stream` 块。保持 `proxy_pass` 指向 Server 的回环业务监听，使用计划暴露的公网端口，并在 `deny all` 前填入允许的客户端 IP 或 CIDR。验证 `nginx -t` 后重载，再从授权来源连接。SSH 仍使用目标服务的主机密钥和用户认证。 [Nginx stream 来源限制](https://nginx.org/en/docs/stream/ngx_stream_access_module.html) · [TCP 半关闭语义](https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_half_close)
+
+示例的代理空闲超时为一小时。保持长时间空闲的 SSH 会话时，可以按部署需要调整该值或配置 SSH keepalive。
+
+```sh
+ssh -p 2222 user@your-server-host
+```
 
 ## 在同一个 Server 启动多条隧道
 

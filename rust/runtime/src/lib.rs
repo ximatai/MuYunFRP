@@ -35,12 +35,16 @@ impl<T, E: Display> Context<T> for std::result::Result<T, E> {
     }
 }
 
-fn loopback(value: &OsStr, role: &str) -> Result<SocketAddr> {
-    let address: SocketAddr = value
+fn socket_address(value: &OsStr, role: &str) -> Result<SocketAddr> {
+    value
         .to_str()
         .ok_or("address must be valid UTF-8")?
         .parse()
-        .context(role)?;
+        .context(role)
+}
+
+fn loopback(value: &OsStr, role: &str) -> Result<SocketAddr> {
+    let address = socket_address(value, role)?;
     if !address.ip().is_loopback() {
         return Err(format!("{role} must be an explicit loopback address").into());
     }

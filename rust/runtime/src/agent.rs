@@ -1,6 +1,6 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, ErrorKind};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,13 +18,14 @@ use tokio_tungstenite::tungstenite::{
 use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 
 use crate::{
-    Context, DEADLINE, Error, Result, destination, next_binary, session, token, ws_config,
+    Context, DEADLINE, Error, Result, destination, next_binary, session, socket_address, token,
+    ws_config,
 };
 
 const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(4);
 const BACKOFF_RESET_AFTER: Duration = Duration::from_secs(10);
-const USAGE: &str = "usage: muyun-frp-agent [--reconnect] <server-address> <tls-name> <tcp-target> <ca-pem>\n       muyun-frp-agent [--reconnect] --wss <domain[:port]> <tcp-target> <ca-pem>";
+const USAGE: &str = "usage: muyun-frp-agent [--reconnect] [--allow-non-loopback-target] <server-address> <tls-name> <tcp-target> <ca-pem>\n       muyun-frp-agent [--reconnect] [--allow-non-loopback-target] --wss <domain[:port]> <tcp-target> <ca-pem>";
 
 enum ServerEndpoint {
     Loopback(SocketAddr, ServerName<'static>),
@@ -187,9 +188,36 @@ async fn connect(
         .map_err(Temporary)?
 }
 
+fn target_address(value: &OsStr, allow_non_loopback: bool) -> Result<SocketAddr> {
+    if !allow_non_loopback {
+        return destination(value, "TCP target");
+    }
+
+    let address = socket_address(value, "TCP target")?;
+    let ip = address.ip().to_canonical();
+    if ip.is_unspecified() || ip.is_multicast() || matches!(ip, IpAddr::V4(ip) if ip.is_broadcast())
+    {
+        return Err("TCP target must be a unicast address".into());
+    }
+    if address.port() == 0 {
+        return Err("TCP target requires a nonzero port".into());
+    }
+    Ok(address)
+}
+
 pub async fn agent(args: impl Iterator<Item = OsString>) -> Result<()> {
     let mut args = args.peekable();
-    let reconnect = args.next_if(|arg| arg == "--reconnect").is_some();
+    let mut reconnect = false;
+    let mut allow_non_loopback = false;
+    while let Some(arg) =
+        args.next_if(|arg| arg == "--reconnect" || arg == "--allow-non-loopback-target")
+    {
+        match arg.to_str() {
+            Some("--reconnect") if !reconnect => reconnect = true,
+            Some("--allow-non-loopback-target") if !allow_non_loopback => allow_non_loopback = true,
+            _ => return Err(USAGE.into()),
+        }
+    }
     let [server, name, target, ca]: [_; 4] =
         args.collect::<Vec<_>>().try_into().map_err(|_| USAGE)?;
     let server = if server == "--wss" {
@@ -201,7 +229,7 @@ pub async fn agent(args: impl Iterator<Item = OsString>) -> Result<()> {
                 .context("TLS name")?,
         )
     };
-    let target = destination(&target, "TCP target")?;
+    let target = target_address(&target, allow_non_loopback)?;
     let token = token()?;
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_file_iter(ca).context("open Agent CA file")? {
@@ -257,6 +285,32 @@ mod tests {
 
     use super::*;
     use crate::test_support::tls_pair;
+
+    #[test]
+    fn remote_tcp_targets_require_opt_in_and_unicast() {
+        for target in ["192.168.6.203:22", "[fd12::4]:22"] {
+            assert!(target_address(OsStr::new(target), false).is_err());
+            assert_eq!(
+                target_address(OsStr::new(target), true).unwrap(),
+                target.parse::<SocketAddr>().unwrap(),
+            );
+        }
+        assert!(target_address(OsStr::new("127.0.0.1:22"), false).is_ok());
+        for target in [
+            "192.168.6.203:0",
+            "0.0.0.0:22",
+            "[::]:22",
+            "224.0.0.1:22",
+            "[ff02::1]:22",
+            "255.255.255.255:22",
+            "[::ffff:0.0.0.0]:22",
+        ] {
+            assert!(
+                target_address(OsStr::new(target), true).is_err(),
+                "{target}"
+            );
+        }
+    }
 
     #[test]
     fn public_endpoint_uses_dns_identity_and_https_port() -> Result<()> {
