@@ -5,10 +5,10 @@ permissions:
 
 on:
   push:
-    branches: [ "master" ]
+    branches: [ "java-legacy" ]
     tags: [ "v*" ]  # 新增标签触发条件
   pull_request:
-    branches: [ "master" ]
+    branches: [ "java-legacy" ]
 
 jobs:
   check:

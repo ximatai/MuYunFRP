@@ -1,0 +1,140 @@
+name: Rust CI and package
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master, codex/rust-rewrite]
+    tags: ['rust-v*']
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust.yml'
+      - README.md
+      - LICENSE
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: '1.100.1'
+  RELEASE_TARGET: x86_64-unknown-linux-musl
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      package: ${{ steps.package.outputs.name }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install the toolchain and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends musl-tools nginx
+          rustup toolchain install "$RUST_VERSION" --profile minimal \
+            --component rustfmt --component clippy --target "$RELEASE_TARGET"
+      - name: Check and test the workspace
+        run: |
+          cargo +"$RUST_VERSION" fmt --all -- --check
+          cargo +"$RUST_VERSION" clippy --locked --workspace --all-targets -- -D warnings
+          cargo +"$RUST_VERSION" test --locked --workspace
+      - name: Build and package Linux x86_64
+        id: package
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          version=$(cargo +"$RUST_VERSION" metadata --locked --no-deps --format-version 1 |
+            python3 -c 'import json, sys
+          packages = {p["name"]: p["version"] for p in json.load(sys.stdin)["packages"]}
+          if packages["muyun-frp-server"] != packages["muyun-frp-agent"]:
+              sys.exit("Server and Agent versions differ")
+          print(packages["muyun-frp-server"])')
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "rust-v$version" ]]; then
+            echo "Rust tag must match the workspace version: rust-v$version" >&2
+            exit 1
+          fi
+
+          cargo +"$RUST_VERSION" build --locked --release --target "$RELEASE_TARGET" \
+            -p muyun-frp-server -p muyun-frp-agent
+          package="muyun-frp-rust-$version-linux-x86_64"
+          stage="$RUNNER_TEMP/$package"
+          mkdir -p "$stage/docs" "$RUNNER_TEMP/dist"
+          install -m 755 "target/$RELEASE_TARGET/release/muyun-frp-server" \
+            "target/$RELEASE_TARGET/release/muyun-frp-agent" "$stage/"
+          install -m 644 ../LICENSE README.md "$stage/"
+          install -m 644 docs/*.md docs/nginx-*.conf "$stage/docs/"
+          # Link to the checked-out source for references outside the archive.
+          source_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA"
+          sed -i "s|(\.\./\.\./docs/protocol\.md)|($source_url/docs/protocol.md)|" \
+            "$stage/docs/architecture.md"
+          sed -i \
+            -e "s|(\.\./server/tests/transport-comparison\.md)|($source_url/rust/server/tests/transport-comparison.md)|" \
+            -e "s|(\.\./server/tests/support/dynamic_streams\.rs)|($source_url/rust/server/tests/support/dynamic_streams.rs)|" \
+            -e "s|(\.\./runtime/src/session/tests\.rs)|($source_url/rust/runtime/src/session/tests.rs)|" \
+            "$stage/docs/transport-proposal.md"
+          tar -czf "$RUNNER_TEMP/dist/$package.tar.gz" -C "$RUNNER_TEMP" "$package"
+          (cd "$RUNNER_TEMP/dist" && sha256sum "$package.tar.gz" > SHA256SUMS)
+          echo "name=$package" >> "$GITHUB_OUTPUT"
+      - name: Test the extracted package
+        env:
+          PACKAGE: ${{ steps.package.outputs.name }}
+        run: |
+          (cd "$RUNNER_TEMP/dist" && sha256sum -c SHA256SUMS)
+          unpacked=$(mktemp -d "$RUNNER_TEMP/rust-package.XXXXXX")
+          tar -xzf "$RUNNER_TEMP/dist/$PACKAGE.tar.gz" -C "$unpacked"
+          for scenario in local_smoke multi_tunnel tunnel_diagnostics session_recovery graceful_shutdown token_rotation nginx_pilot; do
+            python3 -B "server/tests/run_$scenario.py" --bin-dir "$unpacked/$PACKAGE"
+          done
+      - name: Upload the verified package
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+
+  release-draft:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/rust-v')
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Download this run's verified package
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ needs.linux.outputs.package }}
+          path: ${{ runner.temp }}/dist
+      - name: Create the Rust release draft
+        shell: bash
+        working-directory: ${{ runner.temp }}/dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE: ${{ needs.linux.outputs.package }}
+        run: |
+          sha256sum --strict -c SHA256SUMS
+          tag_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$GITHUB_REF_NAME" --jq .sha)
+          if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+            echo "The Rust tag no longer points to the tested commit." >&2
+            exit 1
+          fi
+
+          printf -v notes 'Linux x86_64 Server and Agent. The archive includes installation instructions and an Nginx pilot configuration.\n\nTested commit: %s\nCI run: %s\n' \
+            "$GITHUB_SHA" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          version=${GITHUB_REF_NAME#rust-v}
+          release_flags=()
+          if [[ ${version%%+*} == *-* ]]; then
+            release_flags+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" "$PACKAGE.tar.gz" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --draft --latest=false \
+            "${release_flags[@]}" --title "MuYunFRP Rust $version" \
+            --notes "$notes"

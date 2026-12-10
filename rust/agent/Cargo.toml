@@ -1,0 +1,9 @@
+[package]
+name = "muyun-frp-agent"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+muyun-frp-runtime = { path = "../runtime" }
+tokio.workspace = true
