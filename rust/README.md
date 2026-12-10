@@ -146,7 +146,7 @@ shutdown_grace_seconds = 30
 diagnostics_socket = "admin/frp.sock"
 ```
 
-在启动 Server 前建立 socket 目录。相对路径以 TOML 所在目录为基准，绝对路径也可用。使用较短的路径以符合系统的 Unix socket 路径长度限制。目录须由 Server 的运行用户拥有且仅该用户可访问。查询命令由同一个用户运行，只需 socket 路径。
+在启动 Server 前建立 socket 目录。相对路径以 TOML 所在目录为基准，绝对路径也可用。使用较短的路径以符合系统的 Unix socket 路径长度限制。目录须由 Server 的运行用户拥有且仅该用户可访问。查询命令由同一个用户运行，只需 socket 路径。运行期间应保持 socket 的路径和权限；手工修改权限会使 Server 保留该文件，重启前需要在确认旧进程已退出后清理。
 
 ```sh
 mkdir -m 700 "$config_dir/admin"
