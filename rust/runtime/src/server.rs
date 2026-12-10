@@ -192,14 +192,26 @@ async fn configured(path: &Path) -> Result<()> {
                 .run(tls, &tunnel.token, &prefix, Some(status), stopping)
                 .await;
             status.stopped();
-            if let Err(error) = result {
+            if let Err(error) = &result
+                && !*stopping.borrow()
+            {
                 eprintln!("{prefix}listener stopped: {error}");
             }
+            result
         })
         .collect();
     let forwarding = async {
-        while active.next().await.is_some() {}
-        Err("all configured tunnel listeners stopped".into())
+        let mut interrupted = false;
+        while let Some(result) = active.next().await {
+            interrupted |= *stopping.borrow() && result.is_err();
+        }
+        if !*stopping.borrow() {
+            Err("all configured tunnel listeners stopped".into())
+        } else if interrupted {
+            Err("one or more tunnel sessions ended during shutdown".into())
+        } else {
+            Ok(())
+        }
     };
     let serving = async {
         match endpoint {
@@ -333,10 +345,11 @@ impl Listeners {
                     biased;
                     () = &mut stopping_requested => {
                         drop(agent);
-                        if let Err(error) = session.await {
+                        let result = session.await;
+                        if let Err(error) = &result {
                             eprintln!("{log_prefix}Agent session ended during shutdown: {error}");
                         }
-                        return Ok(());
+                        return result;
                     }
                     result = &mut session => result,
                     result = reject_connections(&agent) => return result.context("accept second Agent"),

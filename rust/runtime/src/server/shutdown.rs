@@ -4,7 +4,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 
-use crate::Result;
+use crate::{Context, Result};
 
 pub(crate) async fn requested(stop: &watch::Receiver<bool>) {
     let _ = stop.clone().wait_for(|requested| *requested).await;
@@ -13,8 +13,6 @@ pub(crate) async fn requested(stop: &watch::Receiver<bool>) {
 #[cfg(unix)]
 pub(super) fn signal() -> Result<impl Future<Output = ()>> {
     use tokio::signal::unix::{SignalKind, signal};
-
-    use crate::Context;
 
     let mut term = signal(SignalKind::terminate()).context("listen for SIGTERM")?;
     let mut interrupt = signal(SignalKind::interrupt()).context("listen for SIGINT")?;
@@ -52,7 +50,10 @@ pub(super) async fn run(
     tokio::select! {
         biased;
         () = sleep_until(deadline) => eprintln!("Server: drain deadline reached; closing remaining connections"),
-        _ = &mut serving => eprintln!("Server: drain complete"),
+        result = &mut serving => {
+            result.context("drain interrupted")?;
+            eprintln!("Server: drain complete");
+        }
     }
     Ok(())
 }

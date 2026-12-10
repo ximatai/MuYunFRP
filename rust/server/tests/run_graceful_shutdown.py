@@ -26,6 +26,22 @@ def refused(port_number):
         assert error.errno == errno.ECONNREFUSED, error
 
 
+def assert_reset(conn):
+    try:
+        received = conn.recv(1)
+    except ConnectionResetError:
+        return
+    raise AssertionError(f"expected TCP reset after a truncated response, got {received!r}")
+
+
+def start_agent(stack, binary, directory, addresses, name, target, token):
+    return Process(
+        stack, [binary, f"127.0.0.1:{addresses[name, 'Agent listener']}",
+                "localhost", f"127.0.0.1:{port(target)}", "ca.pem"],
+        directory, token,
+    )
+
+
 def verify(bin_dir, directory):
     server_binary = bin_dir / "muyun-frp-server"
     agent_binary = bin_dir / "muyun-frp-agent"
@@ -46,15 +62,9 @@ def verify(bin_dir, directory):
         server = Process(stack, [server_binary, "--config", config], directory, alpha_token)
         addresses = ready(server, targets.keys())
 
-        def start_agent(name, token):
-            return Process(
-                stack, [agent_binary, f"127.0.0.1:{addresses[name, 'Agent listener']}",
-                        "localhost", f"127.0.0.1:{port(targets[name])}", "ca.pem"],
-                directory, token,
-            )
-
         for name, token in (("alpha", alpha_token), ("beta", beta_token)):
-            start_agent(name, token).expect("Agent authenticated")
+            agent = start_agent(stack, agent_binary, directory, addresses, name, targets[name], token)
+            agent.expect("Agent authenticated")
             server.expect(f"Tunnel {name}: Agent authenticated")
 
         def flow(name, marker):
@@ -84,7 +94,8 @@ def verify(bin_dir, directory):
         for address in addresses.values():
             refused(address)
         for name, token in (("alpha", alpha_token), ("beta", beta_token)):
-            assert start_agent(name, token).process.wait(timeout=TIMEOUT) != 0
+            rejected = start_agent(stack, agent_binary, directory, addresses, name, targets[name], token)
+            assert rejected.process.wait(timeout=TIMEOUT) != 0
         assert subprocess.run(status, capture_output=True, timeout=TIMEOUT).returncode == 2
 
         # A repeated stop request must leave the original deadline in force.
@@ -103,9 +114,63 @@ def verify(bin_dir, directory):
         assert server.process.wait(timeout=TIMEOUT) == 0
         elapsed = monotonic() - sent
         assert GRACE - 0.1 <= elapsed < GRACE + 1.5, elapsed
-        assert_closed(held_client)
+        assert_reset(held_client)
         assert_closed(held_target)
+        assert not socket_path.exists()
+        assert not any("drain complete" in line for line in server.output)
         print(f"Finished a half-closed transfer and enforced one {GRACE}s deadline across two tunnels ({elapsed:.2f}s)")
+
+    with ExitStack() as stack:
+        alpha_target, beta_target = (reserve(stack) for _ in range(2))
+        alpha_target.listen()
+        beta_target.listen()
+        server = Process(stack, [server_binary, "--config", config], directory, alpha_token)
+        addresses = ready(server, {"alpha", "beta"})
+        alpha = start_agent(stack, agent_binary, directory, addresses, "alpha", alpha_target, alpha_token)
+        start_agent(stack, agent_binary, directory, addresses, "beta", beta_target, beta_token)
+        assert {server.expect("Tunnel ") for _ in range(2)} == {
+            f"{name}: Agent authenticated" for name in ("alpha", "beta")
+        }
+
+        def response_stream(name, listener, payload):
+            client = stack.enter_context(connect(addresses[name, "TCP listener"]))
+            target = stack.enter_context(accepted(listener))
+            target.sendall(payload)
+            assert client.recv(len(payload), socket.MSG_WAITALL) == payload
+            return client, target
+
+        truncated, _ = response_stream("alpha", alpha_target, b"partial response")
+        half_closed, half_target = response_stream("alpha", alpha_target, b"complete response")
+        half_target.shutdown(socket.SHUT_WR)
+        assert half_closed.recv(1) == b""
+        sibling, sibling_target = response_stream("beta", beta_target, b"beta prefix")
+
+        server.process.terminate()
+        server.expect(f"Server: shutdown requested; drain deadline is {GRACE}s")
+        draining = {server.expect("Tunnel ") for _ in range(2)}
+        assert draining == {
+            f"{name}: Listeners closed; draining admitted streams" for name in ("alpha", "beta")
+        }
+        for address in addresses.values():
+            refused(address)
+        alpha.process.kill()
+        assert alpha.process.wait(timeout=TIMEOUT) < 0
+        server.expect("Tunnel alpha: Agent session ended during shutdown:")
+        assert_reset(truncated)
+        assert half_closed.recv(1) == b""
+        assert server.process.poll() is None
+
+        sibling.sendall(b"beta request tail")
+        sibling.shutdown(socket.SHUT_WR)
+        assert read_all(sibling_target) == b"beta request tail"
+        sibling_target.sendall(b"beta response tail")
+        sibling_target.shutdown(socket.SHUT_WR)
+        assert read_all(sibling) == b"beta response tail"
+        server.expect("Server: drain interrupted")
+        assert server.process.wait(timeout=TIMEOUT) == 1
+        assert not any("drain complete" in line or "drain deadline reached" in line for line in server.output)
+        assert not socket_path.exists()
+        print("Agent loss reset the partial response, preserved the prior FIN and let the sibling tunnel drain")
 
     # The deadline case above exercises a normal completion in one tunnel
     # while another stays open. Also test the final stream in a Server process.

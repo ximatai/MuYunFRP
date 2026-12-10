@@ -6,9 +6,38 @@ use bytes::Bytes;
 use muyun_frp_protocol::{Frame, MAX_DATA, StreamId, WINDOW};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 use crate::session::Outgoing;
+
+pub(crate) struct RelaySocket {
+    tcp: TcpStream,
+    stopping: Option<watch::Receiver<bool>>,
+    forwarded_fin: bool,
+}
+
+impl RelaySocket {
+    pub(crate) fn new(tcp: TcpStream, stopping: Option<watch::Receiver<bool>>) -> Self {
+        Self {
+            tcp,
+            stopping,
+            forwarded_fin: false,
+        }
+    }
+}
+
+impl Drop for RelaySocket {
+    fn drop(&mut self) {
+        // Cancellation during Server drain must not manufacture a clean EOF
+        // for a response whose DATA and FIN were not delivered to TCP.
+        if !self.forwarded_fin
+            && self.stopping.as_ref().is_some_and(|stop| *stop.borrow())
+            && let Err(error) = self.tcp.set_zero_linger()
+        {
+            eprintln!("Server: configure abortive TCP close during drain: {error}");
+        }
+    }
+}
 
 pub(crate) struct Dispatch {
     incoming: mpsc::Sender<Incoming>,
@@ -89,12 +118,14 @@ impl Dispatch {
 impl Relay {
     pub(crate) async fn run(
         mut self,
-        tcp: TcpStream,
+        mut socket: RelaySocket,
         id: StreamId,
         outgoing: Outgoing,
     ) -> io::Result<()> {
-        tcp.set_nodelay(true)?;
-        let (mut read, mut write) = tcp.into_split();
+        socket.tcp.set_nodelay(true)?;
+        // Borrow each half so dropping the writer cannot send an implicit
+        // TCP FIN before RelaySocket decides how the connection should close.
+        let (mut read, mut write) = socket.tcp.split();
         let send = async {
             let mut buffer = vec![0; MAX_DATA];
             loop {
@@ -123,7 +154,11 @@ impl Relay {
                         drop(permit);
                         outgoing.relay(id, Frame::Credit).await?;
                     }
-                    Incoming::Fin => return write.shutdown().await,
+                    Incoming::Fin => {
+                        write.shutdown().await?;
+                        socket.forwarded_fin = true;
+                        return Ok(());
+                    }
                 }
             }
             Err(io::Error::new(

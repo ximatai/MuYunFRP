@@ -89,7 +89,7 @@ impl Outgoing {
 }
 
 enum Phase {
-    Opening(TcpStream),
+    Opening(flow::RelaySocket),
     Dialing,
     Active(flow::Dispatch),
 }
@@ -145,7 +145,7 @@ impl<'a> Session<'a> {
         );
     }
 
-    fn open(&mut self, tcp: TcpStream) -> Result<()> {
+    fn open(&mut self, tcp: flow::RelaySocket) -> Result<()> {
         if self.streams.len() == MAX_STREAMS {
             return Ok(());
         }
@@ -181,7 +181,7 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    fn relay(&mut self, id: StreamId, tcp: TcpStream) {
+    fn relay(&mut self, id: StreamId, tcp: flow::RelaySocket) {
         let (dispatch, relay) = flow::channel();
         let outgoing = self.outgoing.clone();
         self.start(id, Phase::Active(dispatch), async move {
@@ -241,7 +241,7 @@ impl<'a> Session<'a> {
         match completion {
             Completion::Dialed(Ok(tcp)) => {
                 self.outgoing.control(id, Frame::Opened)?;
-                self.relay(id, tcp);
+                self.relay(id, flow::RelaySocket::new(tcp, None));
             }
             Completion::Dialed(Err(error)) => {
                 eprintln!("{}stream {id}: target dial: {error}", self.log_prefix);
@@ -261,17 +261,18 @@ impl<'a> Session<'a> {
     }
 }
 
-async fn accept(side: &Side<'_>) -> io::Result<TcpStream> {
+async fn accept(side: &Side<'_>) -> io::Result<flow::RelaySocket> {
     match side {
-        Side::Server(listener, ..) if let Some(listener) = listener.as_ref() => {
-            Ok(listener.accept().await?.0)
+        Side::Server(listener, stopping, _) if let Some(listener) = listener.as_ref() => {
+            let (tcp, _) = listener.accept().await?;
+            Ok(flow::RelaySocket::new(tcp, Some((*stopping).clone())))
         }
         _ => pending().await,
     }
 }
 
 enum Event {
-    Accepted(TcpStream),
+    Accepted(flow::RelaySocket),
     Received(Message),
 }
 

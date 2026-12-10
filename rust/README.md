@@ -126,7 +126,7 @@ MUYUN_FRP_TOKEN="$(cat "$config_dir/beta.token")" target/debug/muyun-frp-agent -
 
 ## 计划停止和重启
 
-Unix Server 收到 `SIGTERM` 或 `SIGINT` 后，关闭 Agent 和业务 TCP 监听。已接纳的 TCP 流可以继续拨号和双向传输，保留数据与 FIN 的顺序。所有隧道共用同一个排空期限。所有会话提早排空时 Server 立即退出，到期时关闭剩余连接并记录超时。已经断线或触发传输超时的会话仍按原规则结束。
+Unix Server 收到 `SIGTERM` 或 `SIGINT` 后，关闭 Agent 和业务 TCP 监听。已接纳的 TCP 流可以继续拨号和双向传输，保留数据与 FIN 的顺序。所有隧道共用同一个排空期限。所有会话提早排空时，Server 记录 `drain complete` 并以退出码 `0` 退出。如果排空期间 Agent 会话异常结束，Server 记录受影响的隧道，让其他隧道继续排空，并在期限内结束时记录 `drain interrupted`、返回 `1`。全局期限到达时仍返回 `0`，记录 `drain deadline reached` 并关闭剩余连接。排空中被中止的客户端连接若尚未转发响应方向的 FIN，会收到 TCP 重置。已转发的半关闭仍保留。
 
 默认期限是 30 秒，位置参数入口使用此默认值。TOML 可在第一个 `[[tunnels]]` 之前设置整数 `shutdown_grace_seconds`，范围为 1 至 300 秒。
 
@@ -134,7 +134,7 @@ Unix Server 收到 `SIGTERM` 或 `SIGINT` 后，关闭 Agent 和业务 TCP 监�
 shutdown_grace_seconds = 30
 ```
 
-命令行运行时，用 `kill -TERM "$server_pid"` 停止并等待进程退出。启用本机诊断时，排空一开始即关闭诊断端点，期间查询返回退出码 `2`。日志记录排空开始、完成或到期。正常停止会移除 Server 创建且仍位于原路径的诊断 socket，同一份配置可以直接重启。
+命令行运行时，用 `kill -TERM "$server_pid"` 停止并等待进程退出。启用本机诊断时，排空一开始即关闭诊断端点，期间查询返回退出码 `2`。日志记录排空开始和对应结果。正常停止会移除 Server 创建且仍位于原路径的诊断 socket，同一份配置可以直接重启。
 
 用 systemd 管理时，`systemctl stop` 通过默认的 `SIGTERM` 发起排空。将 `TimeoutStopSec` 设得大于应用排空期限，并为进程退出留出余量。例如应用期限为 30 秒时，可设 `TimeoutStopSec=40s`。单独部署的 Agent 应保持运行直到 Server 排空完成，带 `--reconnect` 的 Agent 会等待 Server 恢复。
 
@@ -219,7 +219,7 @@ python3 -B server/tests/run_graceful_shutdown.py
 
 本机诊断脚本验证入口启动失败、Agent 离线、目标不可用与 HTTP 探测成功的区别。它检查鉴权和断线后的状态、诊断期间另一条隧道的转发、退出码、凭据与响应脱敏，以及 Server 停止后查询失败。
 
-排空脚本用同一个 Server 和两条实际 Agent 隧道验证 `SIGTERM`。脚本在确认双监听关闭后检查新连接被拒绝，验证已有流的尾部数据和半关闭，并检查另一条持续打开的流在全局期限到达时被关闭。位置参数入口另测最后一条流完整结束和无已鉴权 Agent 时提前退出。
+排空脚本用同一个 Server 和两条实际 Agent 隧道验证 `SIGTERM`。脚本在确认双监听关闭后检查新连接被拒绝，验证已有流的尾部数据和半关闭，并检查另一条持续打开的流在全局期限到达时被关闭。脚本还会在排空中强制停止其中一个 Agent，核对截断响应收到 TCP 重置、已转发的 FIN 得以保留，以及另一条隧道可继续传输。位置参数入口另测最后一条流完整结束和无已鉴权 Agent 时提前退出。
 
 Nginx 试点验收另需 `nginx` 和 `curl`。脚本把 [Nginx 示例](docs/nginx-pilot.conf) 渲染到临时目录内，用回环端口检查 Agent 来源准入、两段 TLS、域名和 Upgrade、HTTPS 双向转发、目标拨号失败，以及经 Nginx 502 自动重连。
 
