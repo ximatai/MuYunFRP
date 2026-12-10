@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "muyun-frp-agent"
-version = "3.0.0-rc.1"
+version = "3.0.0-rc.2"
 dependencies = [
  "muyun-frp-runtime",
  "tokio",
@@ -344,14 +344,14 @@ dependencies = [
 
 [[package]]
 name = "muyun-frp-protocol"
-version = "3.0.0-rc.1"
+version = "3.0.0-rc.2"
 dependencies = [
  "bytes",
 ]
 
 [[package]]
 name = "muyun-frp-runtime"
-version = "3.0.0-rc.1"
+version = "3.0.0-rc.2"
 dependencies = [
  "bytes",
  "futures-util",
@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "muyun-frp-server"
-version = "3.0.0-rc.1"
+version = "3.0.0-rc.2"
 dependencies = [
  "futures-util",
  "muyun-frp-runtime",

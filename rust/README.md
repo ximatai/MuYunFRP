@@ -1,4 +1,4 @@
-# MuYunFRP Rust 开发版
+# MuYunFRP Rust
 
 每条隧道通过一条 WSS 连接转发一个 TCP 入口。Server 可以从 TOML 文件启动多条命名隧道，也支持用位置参数启动单条隧道。每条隧道同时接受一个已鉴权的 Agent，Agent 为每条转发连接拨号到自己配置的 TCP 目标。Server 的监听地址须为回环地址。Agent 默认只允许回环目标，也可以显式启用非回环目标。Agent 可直连回环 Server，或选择 [Nginx 公网 WSS 入口](docs/public-pilot.md)。默认情况下，Agent 在传输中断后退出，由操作者重新运行。
 
@@ -12,7 +12,7 @@
 
 ## Linux x86_64 构建产物
 
-GitHub Actions 的 **Rust CI and package** 工作流生成 `muyun-frp-rust-<版本>-linux-x86_64.tar.gz` 和 `SHA256SUMS`。CI 解包后使用包内的 Server 和 Agent 做实际进程验收。下载并解开 Actions 的产物 ZIP 后，在该目录执行：
+当前候选版本为 **3.0.0-rc.2**，对应标签 `rust-v3.0.0-rc.2`。GitHub Actions 的 **Rust CI and package** 工作流生成 `muyun-frp-rust-<版本>-linux-x86_64.tar.gz` 和 `SHA256SUMS`。CI 解包后使用包内的 Server 和 Agent 做实际进程验收。下载并解开 Actions 的产物 ZIP 后，在该目录执行：
 
 ```sh
 sha256sum -c SHA256SUMS
@@ -323,7 +323,7 @@ python3 -B server/tests/run_nginx_pilot.py
 - 拨号或 TCP 转发失败时关闭对应流。如果发送队列已满且需要新入队的控制消息，会话立即结束。WSS 单条消息发送及 flush 在 10 秒内未完成，或检测到传输中断时，也结束会话并释放其队列、TCP 套接字和待完成的拨号。
 - 鉴权后两端都使用标准 WebSocket Ping/Pong 检测半开连接。首次 Ping 在会话启动 20 秒后调度，此后从上一条 Ping 写入并 flush 完成起间隔 20 秒。到调度时间起 10 秒内须完成 Ping 写入及 flush，写入完成后 10 秒内须收到载荷匹配的 Pong。Ping 使用单独的发送槽，在当前消息写完后优先发送，应用消息仍按 FIFO 顺序发送。任一探测期限超时会释放整个会话。该探测仅检查 WSS，业务 TCP 流的空闲和停读不影响探测。
 
-每条隧道连接单一 TCP 目标并允许一个活跃 Agent。隔离回环验证覆盖直连和 Nginx 双入口。多隧道配置在 Server 启动时加载，本机诊断通过可选的 Unix socket 提供。真实公网多隧道接入、受控 RTT 和丢包、长期运行与高并发容量仍待验收。
+每条隧道连接单一 TCP 目标并允许一个活跃 Agent。隔离回环验证覆盖直连和 Nginx 双入口。多隧道配置在 Server 启动时加载，启用本机 Unix socket 后可在线新增隧道。已在独立公网试点验证双业务域名共用 443，以及通用 TCP 的 SSH/SFTP 转发。受控 RTT 和丢包、长期运行与高并发容量仍需按部署环境验收。
 
 ## 独立评审
 

@@ -9,6 +9,7 @@ on:
     paths:
       - 'rust/**'
       - '.github/workflows/rust.yml'
+      - README.md
       - LICENSE
   workflow_dispatch:
 
