@@ -12,12 +12,12 @@
 
 ## 构建产物
 
-GitHub Actions 的 **Rust CI and package** 为 Linux x86_64 和 macOS Apple Silicon 分别打包。每个归档包含 Server、Agent 和部署文档。`3.0.0-rc.2` 的 Release 归档只有 Linux x86_64。macOS ARM64 归档从启用双平台构建后的标签开始随 Release 提供，亦可从对应的 Actions 构建下载。
+GitHub Actions 的 **Rust CI and package** 为 Linux x86_64 和 macOS Apple Silicon 分别打包。每个归档包含 Server、Agent 和部署文档。从 `3.0.0-rc.3` 起，同一个 Rust Release 提供两个平台的归档，使用同一份 `SHA256SUMS`。
 
-从 Release 下载对应平台的归档及 `SHA256SUMS`。如果下载的是 Actions 产物 ZIP，先解开 ZIP。将选定的归档和 `SHA256SUMS` 放在同一空目录，用实际下载的版本替换 `<版本>`：
+从 Release 下载对应平台的归档及 `SHA256SUMS`。如果下载的是 Actions 产物 ZIP，先解开 ZIP。将选定的归档和 `SHA256SUMS` 放在同一空目录，以下以 macOS 的 `3.0.0-rc.3` 为例：
 
 ```sh
-package='muyun-frp-rust-<版本>-macos-arm64'
+package='muyun-frp-rust-3.0.0-rc.3-macos-arm64'
 shasum -a 256 --ignore-missing -c SHA256SUMS &&
   tar -xzf "$package.tar.gz" &&
   cd "$package"
@@ -302,7 +302,7 @@ python3 -B server/tests/run_graceful_shutdown.py
 python3 -B server/tests/run_token_rotation.py
 ```
 
-脚本断言错误 token、未知 CA 和错误证书名称会被拒绝，第二个 Agent 无法加入已占用的会话。它验证目标拨号失败后可以继续开流，检查 32 条并发流的接纳上限，并在第三条流因目标停读而积压时验证另外两条流的完整请求、响应和 TCP 半关闭。慢目标恢复后校验已发送的全部字节。两次进程终止分别验证 Server 关闭业务客户端连接和 Agent 关闭目标连接。Runtime 测试还用可控时钟及回环代理验证空闲探测、错误 Pong、写入期限和无 FIN/RST 的双向阻断。
+脚本断言错误 token、未知 CA 和错误证书名称会被拒绝，第二个 Agent 无法加入已占用的会话。它验证目标拨号失败后可以继续开流，检查 32 条并发流的接纳上限，并在第三条流因目标停读而积压时验证另外两条流的完整请求、响应和 TCP 半关闭。慢目标恢复后校验已发送的全部字节。两次进程终止分别验证 Server 关闭业务客户端连接和 Agent 关闭目标连接。Runtime 测试还会暂扣开流消息，让客户端先分段发送 multipart 请求并半关闭，再验证目标端收到的所有字节顺序一致。Runtime 测试还用可控时钟及回环代理验证空闲探测、错误 Pong、写入期限和无 FIN/RST 的双向阻断。
 
 重连脚本使用实际二进制及本地 TCP 代理，验证 Agent 先启动、退避至上限后连上后启动的 Server。代理在保持 TCP 套接字打开的同时暂停双向转发，脚本确认两端关闭旧流，随后恢复代理并用同一个 Agent 进程完成新的转发。脚本也验证了传输直接关闭后的恢复。
 

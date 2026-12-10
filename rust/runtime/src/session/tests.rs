@@ -237,6 +237,73 @@ async fn expect_closed(socket: &mut TcpStream) -> Result<()> {
 }
 
 #[tokio::test]
+async fn slow_open_preserves_bytes_written_before_target_dial() -> Result<()> {
+    timeout(DEADLINE, async {
+        let target = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let (mut agent_peer, _, agent) = agent_session(&target).await?;
+        let mut server = ServerSession::start().await?;
+        let mut client = server.open(1).await?;
+
+        // Hold the OPEN between the two real runtimes until the client has
+        // sent a multipart request and half-closed its socket.
+        let body = [
+            b"--frp\r\nContent-Disposition: form-data; name=\"file\"; filename=\"test.bin\"\r\n\r\n"
+                .as_slice(),
+            &[0x16; muyun_frp_protocol::MAX_DATA],
+            &[0x42; muyun_frp_protocol::MAX_DATA],
+            b"\r\n--frp--\r\n",
+        ]
+        .concat();
+        let header = format!(
+            "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=frp\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let expected = [header.as_bytes(), &body].concat();
+        client.write_all(header.as_bytes()).await?;
+        for chunk in body.chunks(4096) {
+            client.write_all(chunk).await?;
+        }
+        client.shutdown().await?;
+
+        let probe = Bytes::from_static(b"pending open");
+        server.peer.send(Message::Ping(probe.clone())).await?;
+        assert_eq!(server.peer.next().await.transpose()?, Some(Message::Pong(probe)));
+
+        send(&mut agent_peer, 1, Frame::Open).await?;
+        assert!(matches!(receive(&mut agent_peer).await?, (1, Frame::Opened)));
+        let (mut upstream, _) = target.accept().await?;
+        send(&mut server.peer, 1, Frame::Opened).await?;
+
+        let forward = async {
+            loop {
+                match receive(&mut server.peer).await? {
+                    (1, Frame::Data(data)) => {
+                        send(&mut agent_peer, 1, Frame::Data(data)).await?;
+                        assert!(matches!(receive(&mut agent_peer).await?, (1, Frame::Credit)));
+                        send(&mut server.peer, 1, Frame::Credit).await?;
+                    }
+                    (1, Frame::Fin) => return send(&mut agent_peer, 1, Frame::Fin).await,
+                    frame => panic!("unexpected request frame: {frame:?}"),
+                }
+            }
+        };
+        let mut received = Vec::new();
+        tokio::try_join!(forward, async {
+            upstream.read_to_end(&mut received).await?;
+            Ok(())
+        })?;
+        assert_eq!(received, expected);
+
+        server.peer.close(None).await?;
+        agent_peer.close(None).await?;
+        assert_eq!(server.task.await?.unwrap_err().to_string(), "WebSocket closed");
+        assert_eq!(agent.await?.unwrap_err().to_string(), "WebSocket closed");
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn drain_preserves_a_pending_open_and_flushes_the_last_data_and_fin() -> Result<()> {
     timeout(DEADLINE, async {
         let mut server = ServerSession::start().await?;
