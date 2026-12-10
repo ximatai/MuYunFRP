@@ -3,12 +3,13 @@ use std::fmt::Write as _;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
-use std::{fs, io};
+use std::{fs, io, thread};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpSocket, TcpStream, UnixListener, UnixStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use super::{Event, Listeners, Status, Statuses};
@@ -89,6 +90,7 @@ impl Endpoint {
         config: &Path,
         requests: mpsc::Sender<ManagementRequest>,
     ) -> Result<()> {
+        let read_slot = Arc::new(Semaphore::new(1));
         loop {
             let (stream, _) = self
                 .listener
@@ -99,7 +101,7 @@ impl Endpoint {
                 // One transaction at a time bounds local work and opt-in probes.
                 let _ = timeout(
                     TRANSACTION_LIMIT,
-                    respond(stream, statuses, config, &requests),
+                    respond(stream, statuses, config, &requests, &read_slot),
                 )
                 .await;
             }
@@ -161,10 +163,15 @@ pub(in crate::server) async fn query(args: &[OsString]) -> Result<u8> {
         }
         _ => return Err(USAGE.into()),
     };
-    let (code, report) = timeout(QUERY_LIMIT, exchange(Path::new(socket), &request))
-        .await
-        .map_err(|_| "Server diagnostics unavailable: query timed out")?
-        .context("Server diagnostics unavailable (verify the Server is running with this socket enabled)")?;
+    let reply = match timeout(QUERY_LIMIT, exchange(Path::new(socket), &request)).await {
+        Ok(result) => result.context("Server diagnostics unavailable (verify the Server is running with this socket enabled)"),
+        Err(_) => Err("Server diagnostics unavailable: query timed out".into()),
+    };
+    let (code, report) = if args[0] == "add" {
+        reply.context("add outcome unconfirmed. Use status to check the tunnel before retrying")?
+    } else {
+        reply?
+    };
     print!("{report}");
     Ok(code)
 }
@@ -189,6 +196,7 @@ async fn respond(
     statuses: &Statuses,
     config: &Path,
     requests: &mpsc::Sender<ManagementRequest>,
+    read_slot: &Arc<Semaphore>,
 ) -> io::Result<()> {
     let mut request = String::new();
     BufReader::new(&mut stream)
@@ -227,9 +235,18 @@ async fn respond(
         (Some(command @ ("preflight" | "add")), Some(name), None, None, None)
             if valid_name(name) =>
         {
-            match manage_tunnel(name, command == "add", config, requests).await {
-                Ok(report) => (0, report),
-                Err(error) => (1, format!("{name}: {command} failed: {error}\n")),
+            let already_added = statuses
+                .lock()
+                .unwrap()
+                .get(name)
+                .is_some_and(|status| matches!(&status.listeners, Listeners::Bound { .. }));
+            if already_added {
+                (1, format!("{name}: tunnel has already been added\n"))
+            } else {
+                match manage_tunnel(name, command == "add", config, requests, read_slot).await {
+                    Ok(report) => (0, report),
+                    Err(error) => (1, format!("{name}: {command} failed: {error}\n")),
+                }
             }
         }
         _ => (2, "Invalid diagnostics request\n".into()),
@@ -244,14 +261,26 @@ async fn manage_tunnel(
     add: bool,
     config: &Path,
     requests: &mpsc::Sender<ManagementRequest>,
+    read_slot: &Arc<Semaphore>,
 ) -> Result<String> {
-    // Only this Server's startup configuration may supply a new entry. Read
-    // it on a blocking worker so live TCP flows can continue while it loads.
+    let permit = read_slot
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| "another tunnel configuration read is still in progress")?;
     let config = config.to_owned();
     let name = name.to_owned();
-    let candidate = tokio::task::spawn_blocking(move || Candidate::read(&config, &name))
-        .await
-        .context("read tunnel entry")??;
+    let (loaded, candidate) = oneshot::channel();
+    // File reads can outlive a diagnostics timeout. Keep at most one worker
+    // and detach it from the Tokio runtime so a stuck read can't delay exit.
+    thread::Builder::new()
+        .name("tunnel-config-reader".into())
+        .spawn(move || {
+            let result = Candidate::read(&config, &name);
+            drop(permit);
+            let _ = loaded.send(result);
+        })
+        .context("start tunnel configuration reader")?;
+    let candidate = candidate.await.context("read tunnel entry")??;
     let (reply, response) = oneshot::channel();
     requests
         .send(ManagementRequest {

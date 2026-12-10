@@ -81,6 +81,8 @@ def check_online_add(bin_dir, directory):
         return agent
 
     with ExitStack() as stack:
+        code, report = query("add", "beta")
+        assert code == 2 and "Use status to check the tunnel before retrying" in report
         alpha_target, beta_target = reserve(stack), reserve(stack)
         alpha_target.listen()
         beta_target.listen()
@@ -122,6 +124,10 @@ def check_online_add(bin_dir, directory):
                 results = list(pool.map(lambda _: query("add", "beta"), range(2)))
             assert sorted(code for code, _ in results) == [0, 1], results
             assert any("has already been added" in report for _, report in results), results
+            credential = directory / "online-beta.token"
+            credential.unlink()
+            assert "has already been added" in query("add", "beta")[1]
+            credential.write_text(beta_token)
             assert "agent=offline" in query("status", "beta")[1]
             beta_agent = start_agent(stack, beta_agent_port, beta_target, beta_token)
             server.expect("Tunnel beta: Agent authenticated")

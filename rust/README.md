@@ -174,6 +174,8 @@ target/debug/muyun-frp-server status --socket "$config_dir/admin/frp.sock" gamma
 
 操作只应用指定条目，沿用启动时装载的 TLS 和诊断配置。以后重启仍使用 TOML 文件，因此请保留新增条目。 `add` 返回实际监听地址，初始 Agent 为离线。启动对应 Agent 后，用 `status` 确认会话已鉴权，再用 `check` 或实际业务请求核对目标。
 
+如果 `add` 提示结果未确认，先用 `status` 查询该隧道，再决定是否重试。Server 可能已完成新增，CLI 也可能因为诊断连接中断而没有收到回包。
+
 ## 计划停止和重启
 
 Unix Server 收到 `SIGTERM` 或 `SIGINT` 后，关闭 Agent 和业务 TCP 监听。已接纳的 TCP 流可以继续拨号和双向传输，保留数据与 FIN 的顺序。所有隧道共用同一个排空期限。所有会话提早排空时，Server 记录 `drain complete` 并以退出码 `0` 退出。如果排空期间 Agent 会话异常结束，Server 记录受影响的隧道，让其他隧道继续排空，并在期限内结束时记录 `drain interrupted`、返回 `1`。全局期限到达时仍返回 `0`，记录 `drain deadline reached` 并关闭剩余连接。排空中被中止的客户端连接若尚未转发响应方向的 FIN，会收到 TCP 重置。已转发的半关闭仍保留。
