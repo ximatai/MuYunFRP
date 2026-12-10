@@ -5,10 +5,11 @@ from contextlib import ExitStack
 import errno
 from pathlib import Path
 import secrets
+import signal
 import socket
 import subprocess
 import tempfile
-from time import monotonic
+from time import monotonic, sleep
 
 from run_local_smoke import (
     Process, TIMEOUT, accepted, assert_closed, connect, make_certs, read_all,
@@ -171,6 +172,59 @@ def verify(bin_dir, directory):
         assert not any("drain complete" in line or "drain deadline reached" in line for line in server.output)
         assert not socket_path.exists()
         print("Agent loss reset the partial response, preserved the prior FIN and let the sibling tunnel drain")
+
+    with ExitStack() as stack:
+        targets = {name: reserve(stack) for name in ("alpha", "beta")}
+        for target in targets.values():
+            target.listen()
+        server = Process(stack, [server_binary, "--config", config], directory, alpha_token)
+        addresses = ready(server, targets.keys())
+        flows = {}
+        for name, token in (("alpha", alpha_token), ("beta", beta_token)):
+            agent = start_agent(stack, agent_binary, directory, addresses, name, targets[name], token)
+            agent.expect("Agent authenticated")
+            server.expect(f"Tunnel {name}: Agent authenticated")
+            client = stack.enter_context(connect(addresses[name, "TCP listener"]))
+            target = stack.enter_context(accepted(targets[name]))
+            client.sendall(b"active")
+            assert target.recv(6, socket.MSG_WAITALL) == b"active"
+            flows[name] = (client, target)
+
+        restart = subprocess.run(
+            [server_binary, "restart", "--socket", socket_path, "alpha"],
+            capture_output=True, text=True, timeout=TIMEOUT,
+        )
+        assert restart.returncode == 0 and "draining" in restart.stdout
+        server.expect("Tunnel alpha: Listeners closed; draining admitted streams")
+        local_drain_seen = monotonic()
+        sleep(GRACE / 2)
+        sent = monotonic()
+        server.process.send_signal(signal.SIGINT)
+        server.expect(f"Server: shutdown requested; drain deadline is {GRACE}s")
+        server.expect("Tunnel beta: Listeners closed; draining admitted streams")
+        for address in addresses.values():
+            refused(address)
+
+        # The old tunnel deadline has passed. The global shutdown must still
+        # allow the already admitted alpha flow to finish both directions.
+        sleep(max(0, local_drain_seen + GRACE + 0.1 - monotonic()))
+        client, target = flows["alpha"]
+        client.sendall(b"alpha tail past the tunnel deadline")
+        client.shutdown(socket.SHUT_WR)
+        assert read_all(target) == b"alpha tail past the tunnel deadline"
+        target.sendall(b"alpha response after global shutdown")
+        target.shutdown(socket.SHUT_WR)
+        assert read_all(client) == b"alpha response after global shutdown"
+
+        server.expect("Server: drain deadline reached")
+        assert server.process.wait(timeout=TIMEOUT) == 0
+        elapsed = monotonic() - sent
+        assert GRACE - 0.1 <= elapsed < GRACE + 1.5, elapsed
+        assert_reset(flows["beta"][0])
+        assert_closed(flows["beta"][1])
+        assert not socket_path.exists()
+        assert sum(line.startswith("Tunnel alpha: Agent listener:") for line in server.output) == 1
+        print("Global shutdown superseded an in-flight tunnel restart without reopening listeners")
 
     # The deadline case above exercises a normal completion in one tunnel
     # while another stays open. Also test the final stream in a Server process.

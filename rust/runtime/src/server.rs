@@ -312,11 +312,19 @@ async fn run_tunnel(
         }
         Ok(()) = tunnel.stop_request => {
             stop.send_replace(true);
-            match timeout(grace, &mut serve).await {
-                Ok(result) => result,
-                Err(_) => {
-                    eprintln!("{prefix}drain deadline reached; closing remaining connections");
-                    Ok(())
+            tokio::select! {
+                biased;
+                // The process deadline now owns this drain. Drop only the
+                // tunnel timer and continue polling the same session.
+                () = shutdown::requested(stopping) => serve.await,
+                result = timeout(grace, &mut serve) => {
+                    match result {
+                        Ok(result) => result,
+                        Err(_) => {
+                            eprintln!("{prefix}drain deadline reached; closing remaining connections");
+                            Ok(())
+                        }
+                    }
                 }
             }
         }

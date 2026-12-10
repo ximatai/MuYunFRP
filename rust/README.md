@@ -194,6 +194,8 @@ target/debug/muyun-frp-server restart --socket "$config_dir/admin/frp.sock" gamm
 
 Unix Server 收到 `SIGTERM` 或 `SIGINT` 后，关闭 Agent 和业务 TCP 监听。已接纳的 TCP 流可以继续拨号和双向传输，保留数据与 FIN 的顺序。所有隧道共用同一个排空期限。所有会话提早排空时，Server 记录 `drain complete` 并以退出码 `0` 退出。如果排空期间 Agent 会话异常结束，Server 记录受影响的隧道，让其他隧道继续排空，并在期限内结束时记录 `drain interrupted`、返回 `1`。全局期限到达时仍返回 `0`，记录 `drain deadline reached` 并关闭剩余连接。排空中被中止的客户端连接若尚未转发响应方向的 FIN，会收到 TCP 重置。已转发的半关闭仍保留。
 
+整进程停机开始时，已经在单独排空的隧道也使用上述全局期限；待执行的单隧道重启不会再开启监听。
+
 默认期限是 30 秒，位置参数入口使用此默认值。TOML 可在第一个 `[[tunnels]]` 之前设置整数 `shutdown_grace_seconds`，范围为 1 至 300 秒。
 
 ```toml
