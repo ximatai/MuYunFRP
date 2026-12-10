@@ -128,7 +128,12 @@ jobs:
 
           printf -v notes 'Linux x86_64 Server and Agent. The archive includes installation instructions and an Nginx pilot configuration.\n\nTested commit: %s\nCI run: %s\n' \
             "$GITHUB_SHA" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          version=${GITHUB_REF_NAME#rust-v}
+          release_flags=()
+          if [[ ${version%%+*} == *-* ]]; then
+            release_flags+=(--prerelease)
+          fi
           gh release create "$GITHUB_REF_NAME" "$PACKAGE.tar.gz" SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --verify-tag --draft --latest=false \
-            --title "MuYunFRP Rust ${GITHUB_REF_NAME#rust-v}" \
+            "${release_flags[@]}" --title "MuYunFRP Rust $version" \
             --notes "$notes"
