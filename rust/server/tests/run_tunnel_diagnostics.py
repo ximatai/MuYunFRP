@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from queue import Queue
 import secrets
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -179,10 +180,52 @@ def check_diagnostics(bin_dir, directory):
         server.expect("Tunnel alpha: Agent authenticated")
         assert "Target: HTTP 204 through tunnel" in query(0, "check", "alpha", "--http-path", "/health")
         forward(beta_tcp, beta_target, b"beta survives alpha reconnect and repeated diagnostics")
+        def verify_restart():
+            restarted = start_server(stack)
+            restarted.expect("Tunnel blocked: startup failed: bind TCP listener")
+            current = ready(restarted, {"alpha", "beta"})
+            for name, target_port, credential in (
+                ("alpha", alpha_target_port, token), ("beta", port(beta_target), beta_token)
+            ):
+                start_agent(stack, current[name, "Agent listener"], target_port, credential)
+                restarted.expect(f"Tunnel {name}: Agent authenticated")
+                assert "agent=online" in query(0, "status", name)
+            assert "Target: HTTP 204 through tunnel" in query(0, "check", "alpha", "--http-path", "/health")
+            forward(current["beta", "TCP listener"], beta_target, b"beta forwards after restart")
+            return restarted
+
+        server.stop()
+        assert server.process.returncode == 0 and not endpoint.exists()
+        assert "verify the Server is running" in query(2, "status")
+        server = verify_restart()
+
+        # Model a service manager's exclusive RuntimeDirectory lifecycle.
+        # SIGKILL bypasses application cleanup. Recreate only the dedicated
+        # runtime directory after the supervised process exits.
         server.process.kill()
-        server.process.wait(timeout=TIMEOUT)
+        assert server.process.wait(timeout=TIMEOUT) < 0
         assert endpoint.is_socket()
         assert "verify the Server is running" in query(2, "status")
+        contender = start_server(stack)
+        contender.expect("Server: bind diagnostics socket")
+        assert contender.process.wait(timeout=TIMEOUT) == 1
+        assert endpoint.is_socket()
+        shutil.rmtree(admin)
+        admin.mkdir(mode=0o700)
+        server = verify_restart()
+
+        # A different live socket at the same pathname must survive cleanup.
+        endpoint.rename(admin / "original.sock")
+        with socket.socket(socket.AF_UNIX) as replacement:
+            replacement.bind(str(endpoint))
+            replacement.listen()
+            replacement_stat = endpoint.stat()
+            server.stop()
+            assert server.process.returncode == 0
+            assert endpoint.stat().st_ino == replacement_stat.st_ino
+            with socket.socket(socket.AF_UNIX) as client:
+                client.connect(str(endpoint))
+        (admin / "original.sock").unlink()
         endpoint.unlink()
 
     healthy = tunnel("alpha", 0, 0, 'token_env = "MUYUN_FRP_TOKEN"')
@@ -207,7 +250,7 @@ def check_diagnostics(bin_dir, directory):
         ready(server, {"alpha"})
         assert "listeners=ready" in query(0, "status", "alpha")
         server.stop()
-        endpoint.unlink()
+        assert server.process.returncode == 0 and not endpoint.exists()
 
         save_config(healthy, socket=None)
         server = start_server(stack)
@@ -217,6 +260,8 @@ def check_diagnostics(bin_dir, directory):
     print("Live diagnostics distinguished bind failure, offline Agent, failed target, and healthy HTTP")
     print("A timed-out probe released its target connection with the target write half held open")
     print("Both tunnels forwarded during or after the probe, and disabled or stopped queries failed safely")
+    print("Both tunnels recovered after SIGTERM and after SIGKILL with a recreated private runtime directory")
+    print("An existing file, a live socket at startup, and a live replacement at shutdown were preserved")
 
 
 if __name__ == "__main__":

@@ -134,7 +134,7 @@ Unix Server 收到 `SIGTERM` 或 `SIGINT` 后，关闭 Agent 和业务 TCP 监�
 shutdown_grace_seconds = 30
 ```
 
-命令行运行时，用 `kill -TERM "$server_pid"` 停止并等待进程退出。启用本机诊断时，排空一开始即关闭诊断端点，期间查询返回退出码 `2`。日志记录排空开始、完成或到期。重启前按下一节的说明处理遗留的诊断 socket。
+命令行运行时，用 `kill -TERM "$server_pid"` 停止并等待进程退出。启用本机诊断时，排空一开始即关闭诊断端点，期间查询返回退出码 `2`。日志记录排空开始、完成或到期。正常停止会移除 Server 创建且仍位于原路径的诊断 socket，同一份配置可以直接重启。
 
 用 systemd 管理时，`systemctl stop` 通过默认的 `SIGTERM` 发起排空。将 `TimeoutStopSec` 设得大于应用排空期限，并为进程退出留出余量。例如应用期限为 30 秒时，可设 `TimeoutStopSec=40s`。单独部署的 Agent 应保持运行直到 Server 排空完成，带 `--reconnect` 的 Agent 会等待 Server 恢复。
 
@@ -177,12 +177,21 @@ Server 通过该隧道实际监听的 TCP 入口发一次 HTTP GET，最多等�
 | `2` | 参数无效、隧道名未知或诊断 socket 不可达 |
 | `3` | 监听与已鉴权的 Agent 均可用，目标未验证 |
 
-Server 启动时发现 socket 路径被占用会退出并保留已有路径。停止或崩溃后的旧 socket 无法响应查询。重启前确认旧 Server 已退出，再删除它留下的 socket。
+Server 启动时发现诊断路径已存在会退出并保留该路径。若进程被强制杀死，普通目录中的旧 socket 可能需要在确认 Server 已退出后手动清理。
 
-```sh
-rm "$config_dir/admin/frp.sock"
-target/debug/muyun-frp-server --config "$config_dir/tunnels.toml"
+需要无人值守恢复时，为每个 systemd 系统服务实例分配独占的临时运行目录。将 TOML 中的 `diagnostics_socket` 设为 `"/run/muyun-frp-pilot/frp.sock"`，在服务的 `[Service]` 中加入下列配置。保留服务实际使用的 `User=` 和启动命令。为不同实例使用不同的目录名，并只在目录中放该服务的临时运行文件。
+
+```ini
+[Service]
+RuntimeDirectory=muyun-frp-pilot
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=no
+Restart=on-failure
+RestartSec=1s
+TimeoutStopSec=40s
 ```
+
+systemd 创建归运行用户所有的私有目录，并在服务停止时移除该目录，包括异常退出触发自动重启的情形。诊断命令仍以 Server 用户身份运行，使用上述绝对路径。配置、证书和凭据应继续保存在各自的持久目录。[systemd.exec 手册](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#RuntimeDirectory=)
 
 ## 自动验收
 

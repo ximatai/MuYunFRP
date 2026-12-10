@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::io;
 use std::net::SocketAddr;
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+use std::{fs, io};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpSocket, TcpStream, UnixListener, UnixStream};
@@ -22,7 +22,32 @@ const MAX_PATH: usize = 1024;
 const MAX_COMMAND: u64 = (MAX_PATH + 80) as u64;
 const MAX_STATUS_LINE: u64 = 1024;
 
-pub(in crate::server) struct Endpoint(UnixListener);
+pub(in crate::server) struct Endpoint {
+    listener: UnixListener,
+    path: PathBuf,
+    bound: fs::Metadata,
+}
+
+fn same_socket(bound: &fs::Metadata, current: &fs::Metadata) -> bool {
+    current.file_type().is_socket()
+        && current.dev() == bound.dev()
+        && current.ino() == bound.ino()
+        && current.ctime() == bound.ctime()
+        && current.ctime_nsec() == bound.ctime_nsec()
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        // Keep the listener alive while removing its own directory entry.
+        // The check and unlink rely on the operator-controlled directory:
+        // other processes running as the same UID must not mutate it concurrently.
+        if fs::symlink_metadata(&self.path).is_ok_and(|entry| same_socket(&self.bound, &entry))
+            && let Err(error) = fs::remove_file(&self.path)
+        {
+            eprintln!("Server diagnostics: remove socket: {error}");
+        }
+    }
+}
 
 impl Endpoint {
     pub fn bind(path: &Path) -> Result<Self> {
@@ -42,18 +67,25 @@ impl Endpoint {
             );
         }
 
-        // Binding never replaces an existing pathname. Leave the entry for
-        // the operator to remove after verifying that the Server has stopped.
+        // Bind exclusively even if a previous process left a stale entry.
         let listener = UnixListener::bind(path).context(
             "bind diagnostics socket (check for an existing path or use a shorter path)",
         )?;
-        Ok(Self(listener))
+        let bound = fs::symlink_metadata(path).context("inspect bound diagnostics socket")?;
+        if !bound.file_type().is_socket() || bound.uid() != uid() {
+            return Err("diagnostics socket path changed during startup".into());
+        }
+        Ok(Self {
+            listener,
+            path: path.to_owned(),
+            bound,
+        })
     }
 
     pub async fn serve(self, statuses: &BTreeMap<&str, Status>) -> Result<()> {
         loop {
             let (stream, _) = self
-                .0
+                .listener
                 .accept()
                 .await
                 .context("accept diagnostics connection")?;
