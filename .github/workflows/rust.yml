@@ -89,7 +89,7 @@ jobs:
           (cd "$RUNNER_TEMP/dist" && sha256sum -c SHA256SUMS)
           unpacked=$(mktemp -d "$RUNNER_TEMP/rust-package.XXXXXX")
           tar -xzf "$RUNNER_TEMP/dist/$PACKAGE.tar.gz" -C "$unpacked"
-          for scenario in local_smoke multi_tunnel tunnel_diagnostics session_recovery graceful_shutdown nginx_pilot; do
+          for scenario in local_smoke multi_tunnel tunnel_diagnostics session_recovery graceful_shutdown token_rotation nginx_pilot; do
             python3 -B "server/tests/run_$scenario.py" --bin-dir "$unpacked/$PACKAGE"
           done
       - name: Upload the verified package
