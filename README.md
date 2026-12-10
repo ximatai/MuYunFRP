@@ -4,19 +4,19 @@ MuYunFRP 是一个自托管的 TCP 内网穿透工具。公网 Server 接收业�
 
 ## 下载与安装
 
-从 [GitHub Releases](https://github.com/ximatai/MuYunFRP/releases) 选择对应平台的归档和 `SHA256SUMS`。也可以在 [GitHub Actions](https://github.com/ximatai/MuYunFRP/actions/workflows/rust.yml) 下载指定构建的产物 ZIP，先解开 ZIP，再校验其中的归档。
+当前 Rust 候选版本为 **3.0.0-rc.3**。从 [GitHub Releases](https://github.com/ximatai/MuYunFRP/releases) 选择对应平台的归档和 `SHA256SUMS`。也可以在 [GitHub Actions](https://github.com/ximatai/MuYunFRP/actions/workflows/rust.yml) 下载指定构建的产物 ZIP，先解开 ZIP，再校验其中的归档。
 
 | 平台 | 归档 |
 | --- | --- |
 | Linux x86_64 | `muyun-frp-rust-<版本>-linux-x86_64.tar.gz` |
 | macOS Apple Silicon | `muyun-frp-rust-<版本>-macos-arm64.tar.gz` |
 
-`3.0.0-rc.2` 的 Release 归档只有 Linux x86_64。macOS ARM64 归档从启用双平台构建后的标签开始随 Release 提供，亦可从对应的 Actions 构建下载。
+从 `3.0.0-rc.3` 起，同一个 Rust Release 提供两个平台的归档，使用同一份 `SHA256SUMS`。
 
-将选定的归档和 `SHA256SUMS` 放在同一空目录。以下以 macOS 为例，把 `<版本>` 替换为实际下载的版本：
+将选定的归档和 `SHA256SUMS` 放在同一空目录。以下以 macOS 的 `3.0.0-rc.3` 为例：
 
 ```sh
-package='muyun-frp-rust-<版本>-macos-arm64'
+package='muyun-frp-rust-3.0.0-rc.3-macos-arm64'
 shasum -a 256 --ignore-missing -c SHA256SUMS &&
   tar -xzf "$package.tar.gz" &&
   cd "$package"
