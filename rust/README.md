@@ -176,6 +176,20 @@ target/debug/muyun-frp-server status --socket "$config_dir/admin/frp.sock" gamma
 
 如果 `add` 提示结果未确认，先用 `status` 查询该隧道，再决定是否重试。Server 可能已完成新增，CLI 也可能因为诊断连接中断而没有收到回包。
 
+### 停止或重启单条隧道
+
+使用同一个本机诊断入口，按名称操作已启动过的隧道：
+
+```sh
+target/debug/muyun-frp-server stop --socket "$config_dir/admin/frp.sock" gamma
+target/debug/muyun-frp-server status --socket "$config_dir/admin/frp.sock" gamma
+target/debug/muyun-frp-server restart --socket "$config_dir/admin/frp.sock" gamma
+```
+
+`stop` 关闭这一条隧道的两个监听，并按 Server 的排空期限处理已接纳的连接。运行中的隧道收到 `restart` 时先排空，之后以当前运行时记录的地址和凭据重新监听。已停止的隧道可用 `restart` 直接恢复。重启后，启用 `--reconnect` 的 Agent 可重新鉴权。其他隧道继续转发。
+
+看到命令返回 `draining` 表示排空已发起，可用 `status` 跟踪后续的 `draining`、`stopped`、`ready` 或带原因的失败状态。操作沿用现有运行时配置，TOML 文件保持原样。整进程重启后仍按 TOML 启动各条目；要在整进程重启后继续停用某条隧道，请从文件中移除对应条目。
+
 ## 计划停止和重启
 
 Unix Server 收到 `SIGTERM` 或 `SIGINT` 后，关闭 Agent 和业务 TCP 监听。已接纳的 TCP 流可以继续拨号和双向传输，保留数据与 FIN 的顺序。所有隧道共用同一个排空期限。所有会话提早排空时，Server 记录 `drain complete` 并以退出码 `0` 退出。如果排空期间 Agent 会话异常结束，Server 记录受影响的隧道，让其他隧道继续排空，并在期限内结束时记录 `drain interrupted`、返回 `1`。全局期限到达时仍返回 `0`，记录 `drain deadline reached` 并关闭剩余连接。排空中被中止的客户端连接若尚未转发响应方向的 FIN，会收到 TCP 重置。已转发的半关闭仍保留。

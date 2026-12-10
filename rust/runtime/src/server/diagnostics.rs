@@ -67,6 +67,7 @@ enum Event {
     StartupFailed,
     Authenticated,
     Disconnected,
+    Draining,
     Stopped,
 }
 
@@ -101,7 +102,14 @@ impl Status {
         self.record(Event::Stopped);
     }
 
+    pub fn draining(&self) {
+        self.record(Event::Draining);
+    }
+
     fn record(&self, event: Event) {
-        *self.change.lock().unwrap() = (event, Instant::now());
+        let mut change = self.change.lock().unwrap();
+        if !matches!(change.0, Event::Draining) || matches!(event, Event::Stopped) {
+            *change = (event, Instant::now());
+        }
     }
 }

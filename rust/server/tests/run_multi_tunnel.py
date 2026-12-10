@@ -88,7 +88,7 @@ def check_online_add(bin_dir, directory):
         beta_target.listen()
         beta_agent_reservation, beta_tcp_reservation = reserve(stack), reserve(stack)
         beta_agent_port, beta_tcp_port = port(beta_agent_reservation), port(beta_tcp_reservation)
-        initial = (TLS + 'diagnostics_socket = "online-admin/admin.sock"\n'
+        initial = (TLS + 'diagnostics_socket = "online-admin/admin.sock"\nshutdown_grace_seconds = 2\n'
                    + tunnel("alpha", 0, 0, 'token_env = "MUYUN_FRP_TOKEN"'))
         beta = tunnel("beta", beta_agent_port, beta_tcp_port, 'token_file = "online-beta.token"')
         config.write_text(initial)
@@ -97,7 +97,8 @@ def check_online_add(bin_dir, directory):
         beta_agent_reservation.close()
         beta_tcp_reservation.close()
         alpha_tcp = addresses["alpha", "TCP listener"]
-        start_agent(stack, addresses["alpha", "Agent listener"], alpha_target, token)
+        alpha_agent_port = addresses["alpha", "Agent listener"]
+        alpha_agent = start_agent(stack, alpha_agent_port, alpha_target, token)
         server.expect("Tunnel alpha: Agent authenticated")
 
         with connect(alpha_tcp) as client, accepted(alpha_target) as upstream:
@@ -135,6 +136,47 @@ def check_online_add(bin_dir, directory):
             forward(beta_tcp_port, beta_target, b"live-added tunnel forwards")
             exchange(client, upstream, b"existing stream survived all operations")
 
+        assert query("stop", "uncatalogued")[0] == 1
+        with (connect(alpha_tcp) as old_alpha, accepted(alpha_target) as target_alpha,
+              connect(beta_tcp_port) as old_beta, accepted(beta_target) as target_beta):
+            assert query("stop", "alpha") == (0, "alpha: draining. Use status to check the tunnel.\n")
+            server.expect("Tunnel alpha: Listeners closed; draining admitted streams")
+            assert "listeners=draining" in query("status", "alpha")[1]
+            assert "already draining" in query("restart", "alpha")[1]
+            forward(beta_tcp_port, beta_target, b"beta accepts a new flow during alpha stop")
+            exchange(old_alpha, target_alpha, b"alpha completes a previously admitted flow")
+            alpha_agent.expect("Agent reconnect in ")
+            assert "listeners=stopped" in query("status", "alpha")[1]
+            with socket.create_server(("127.0.0.1", alpha_tcp)):
+                assert query("stop", "alpha")[0] == 0
+                assert "bind TCP listener" in query("restart", "alpha")[1]
+                with socket.create_server(("127.0.0.1", alpha_agent_port)):
+                    pass
+            assert query("restart", "alpha")[0] == 0
+            alpha_agent.expect("Agent authenticated")
+            assert "agent=online" in query("status", "alpha")[1]
+            forward(alpha_tcp, alpha_target, b"alpha is back at its original address")
+            exchange(old_beta, target_beta, b"beta original flow survived alpha stop and restart")
+
+        with connect(alpha_tcp) as held, accepted(alpha_target) as upstream:
+            assert query("restart", "alpha")[0] == 0
+            server.expect("Tunnel alpha: drain deadline reached")
+            assert_closed(held)
+            assert_closed(upstream)
+        alpha_agent.expect("Agent authenticated")
+        forward(alpha_tcp, alpha_target, b"alpha restarted after a held connection expired")
+
+        assert query("stop", "alpha")[0] == 0
+        alpha_agent.expect("Agent reconnect in ")
+        assert query("stop", "beta")[0] == 0
+        beta_agent.expect("Agent reconnect in ")
+        assert "listeners=stopped" in query("status", "alpha")[1]
+        assert "listeners=stopped" in query("status", "beta")[1]
+        assert server.process.poll() is None
+        assert query("restart", "beta")[0] == 0
+        beta_agent.expect("Agent authenticated")
+        forward(beta_tcp_port, beta_target, b"Server still manages tunnels after the last one stops")
+
         assert config.read_text() == initial + beta
         server.stop()
         restarted = Process(stack, [server_bin, "--config", config], directory.parent, token)
@@ -142,6 +184,7 @@ def check_online_add(bin_dir, directory):
         beta_agent.expect("Agent authenticated")
         forward(beta_tcp_port, beta_target, b"file-backed entry restored after restart")
         print("Online preflight and add preserved existing connections and recovered from a late bind conflict")
+        print("Individual stop and restart isolated the other tunnel and restored the original listeners")
 
 
 def check_configured(bin_dir, directory):

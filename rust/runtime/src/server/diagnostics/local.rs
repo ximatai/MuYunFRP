@@ -13,7 +13,9 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use super::{Event, Listeners, Status, Statuses};
-use crate::server::{Candidate, ManagementRequest, USAGE, config::valid_name};
+use crate::server::{
+    Candidate, Lifecycle, ManagementCommand, ManagementRequest, USAGE, config::valid_name,
+};
 use crate::{Context, Result};
 
 const TRANSACTION_LIMIT: Duration = Duration::from_secs(4);
@@ -127,11 +129,10 @@ pub(in crate::server) async fn query(args: &[OsString]) -> Result<u8> {
                 .collect::<Option<Vec<_>>>();
             match (command.to_str(), fields.as_deref()) {
                 (Some("status"), Some([])) => (socket, "status\n".into()),
-                (Some(command @ ("status" | "check" | "preflight" | "add")), Some([name]))
-                    if valid_name(name) =>
-                {
-                    (socket, format!("{command} {name}\n"))
-                }
+                (
+                    Some(command @ ("status" | "check" | "preflight" | "add" | "stop" | "restart")),
+                    Some([name]),
+                ) if valid_name(name) => (socket, format!("{command} {name}\n")),
                 (Some("check"), Some([name, "--http-path", path]))
                     if valid_name(name) && valid_http_path(path) =>
                 {
@@ -167,8 +168,11 @@ pub(in crate::server) async fn query(args: &[OsString]) -> Result<u8> {
         Ok(result) => result.context("Server diagnostics unavailable (verify the Server is running with this socket enabled)"),
         Err(_) => Err("Server diagnostics unavailable: query timed out".into()),
     };
-    let (code, report) = if args[0] == "add" {
-        reply.context("add outcome unconfirmed. Use status to check the tunnel before retrying")?
+    let (code, report) = if matches!(args[0].to_str(), Some("add" | "stop" | "restart")) {
+        reply.context(&format!(
+            "{} outcome unconfirmed. Use status to check the tunnel before retrying",
+            args[0].to_string_lossy()
+        ))?
     } else {
         reply?
     };
@@ -249,6 +253,23 @@ async fn respond(
                 }
             }
         }
+        (Some(command @ ("stop" | "restart")), Some(name), None, None, None)
+            if valid_name(name) =>
+        {
+            let action = if command == "stop" {
+                Lifecycle::Stop
+            } else {
+                Lifecycle::Restart
+            };
+            let request = ManagementCommand::Lifecycle {
+                name: name.into(),
+                action,
+            };
+            match request_management(request, requests).await {
+                Ok(report) => (0, report),
+                Err(error) => (1, format!("{name}: {command} failed: {error}\n")),
+            }
+        }
         _ => (2, "Invalid diagnostics request\n".into()),
     };
     stream.write_u8(code).await?;
@@ -281,13 +302,16 @@ async fn manage_tunnel(
         })
         .context("start tunnel configuration reader")?;
     let candidate = candidate.await.context("read tunnel entry")??;
+    request_management(ManagementCommand::Admission { candidate, add }, requests).await
+}
+
+async fn request_management(
+    command: ManagementCommand,
+    requests: &mpsc::Sender<ManagementRequest>,
+) -> Result<String> {
     let (reply, response) = oneshot::channel();
     requests
-        .send(ManagementRequest {
-            candidate,
-            add,
-            reply,
-        })
+        .send(ManagementRequest { command, reply })
         .await
         .map_err(|_| "Server stopped accepting tunnel changes")?;
     response.await.context("receive tunnel operation result")?
@@ -300,6 +324,7 @@ fn status_line(name: &str, status: &Status) -> String {
         Event::StartupFailed => "startup_failed",
         Event::Authenticated => "authenticated",
         Event::Disconnected => "disconnected",
+        Event::Draining => "draining",
         Event::Stopped => "listener_stopped",
     };
     let state = match (&status.listeners, event) {
@@ -308,6 +333,9 @@ fn status_line(name: &str, status: &Status) -> String {
         }
         (Listeners::Bound { agent, tcp, .. }, Event::Stopped) => {
             format!("listeners=stopped agent_listen={agent} tcp_listen={tcp} agent=offline")
+        }
+        (Listeners::Bound { agent, tcp, .. }, Event::Draining) => {
+            format!("listeners=draining agent_listen={agent} tcp_listen={tcp} agent=draining")
         }
         (Listeners::Bound { agent, tcp, .. }, _) => {
             let online = if matches!(event, Event::Authenticated) {
@@ -341,13 +369,22 @@ async fn check(
             writeln!(report, "  Entry: listener stopped").unwrap();
             None
         }
+        (Listeners::Bound { .. }, Event::Draining) => {
+            writeln!(report, "  Entry: listener draining").unwrap();
+            None
+        }
         (Listeners::Bound { tcp, listener, .. }, _) => {
             writeln!(report, "  Entry: listening at {tcp}").unwrap();
             Some((*tcp, listener))
         }
     };
     let Some((tcp, listener)) = entry.filter(|_| matches!(event, Event::Authenticated)) else {
-        report.push_str("  Agent: offline\n  Target: unverified\n");
+        let agent = if matches!(event, Event::Draining) {
+            "draining"
+        } else {
+            "offline"
+        };
+        writeln!(report, "  Agent: {agent}\n  Target: unverified").unwrap();
         return (1, report);
     };
     report.push_str("  Agent: authenticated\n");

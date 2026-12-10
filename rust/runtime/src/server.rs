@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
@@ -64,7 +65,7 @@ const USAGE: &str = "usage: muyun-frp-server <agent-listen> <tcp-listen> <cert-p
        muyun-frp-server --config <file.toml>
        muyun-frp-server status --socket <path> [tunnel]
        muyun-frp-server check --socket <path> <tunnel> [--http-path </path> [--http-host <host[:port]>]]
-       muyun-frp-server <preflight|add> --socket <path> <tunnel>";
+       muyun-frp-server <preflight|add|stop|restart> --socket <path> <tunnel>";
 
 pub async fn server(args: impl Iterator<Item = OsString>) -> Result<()> {
     launch(&args.collect::<Vec<_>>()).await
@@ -72,10 +73,12 @@ pub async fn server(args: impl Iterator<Item = OsString>) -> Result<()> {
 
 pub async fn server_command(args: impl Iterator<Item = OsString>) -> u8 {
     let args = args.collect::<Vec<_>>();
-    if args
-        .first()
-        .is_some_and(|arg| matches!(arg.to_str(), Some("status" | "check" | "preflight" | "add")))
-    {
+    if args.first().is_some_and(|arg| {
+        matches!(
+            arg.to_str(),
+            Some("status" | "check" | "preflight" | "add" | "stop" | "restart")
+        )
+    }) {
         return match diagnostics::query(&args).await {
             Ok(code) => code,
             Err(error) => {
@@ -99,7 +102,7 @@ async fn launch(args: &[OsString]) -> Result<()> {
         [agent, tcp, cert, key]
             if !matches!(
                 agent.to_str(),
-                Some("--config" | "status" | "check" | "preflight" | "add")
+                Some("--config" | "status" | "check" | "preflight" | "add" | "stop" | "restart")
             ) =>
         {
             let agent = loopback(agent, "Agent listen address")?;
@@ -166,7 +169,7 @@ async fn configured(path: &Path) -> Result<()> {
         match result {
             Ok((candidate, listeners)) => {
                 let tunnel = register(candidate, listeners, &mut reserved, &statuses);
-                active.push(run_tunnel(tunnel, tls, stopping));
+                active.push(run_tunnel(tunnel, tls, stopping, grace));
             }
             Err(error) => {
                 eprintln!("Tunnel {}: startup failed: {error}", tunnel.name);
@@ -189,39 +192,55 @@ async fn configured(path: &Path) -> Result<()> {
     let statuses = &statuses;
     let forwarding = async {
         let mut interrupted = false;
+        let mut management_open = true;
+        let shutdown = shutdown::requested(stopping);
+        tokio::pin!(shutdown);
         loop {
+            if active.is_empty()
+                && (*stopping.borrow()
+                    || !management_open
+                    || !reserved
+                        .values()
+                        .any(|tunnel| matches!(tunnel.state, RunningState::Stopped)))
+            {
+                break;
+            }
             tokio::select! {
-                result = active.next() => {
-                    let Some(result) = result else { break };
-                    interrupted |= *stopping.borrow() && result.is_err();
+                biased;
+                () = &mut shutdown, if active.is_empty() => break,
+                Some(exit) = active.next(), if !active.is_empty() => {
+                    let entry = reserved.get_mut(&exit.name).unwrap();
+                    let state = std::mem::replace(&mut entry.state, RunningState::Failed);
+                    if *stopping.borrow() {
+                        interrupted |= exit.result.is_err();
+                    } else if let RunningState::Draining(action) = state {
+                        entry.state = RunningState::Stopped;
+                        if action == Lifecycle::Restart
+                            && let Ok(tunnel) = entry.restart(&exit.name, statuses).await
+                        {
+                            active.push(run_tunnel(tunnel, tls, stopping, grace));
+                        }
+                    }
                 }
-                Some(request) = pending_requests.recv(), if !*stopping.borrow() => {
-                    let ManagementRequest { candidate, add, reply } = request;
+                request = pending_requests.recv(), if management_open && !*stopping.borrow() => {
+                    let Some(ManagementRequest { command, reply }) = request else {
+                        management_open = false;
+                        continue;
+                    };
                     if reply.is_closed() {
                         continue;
                     }
-                    let result = match candidate.bind(&reserved).await {
-                        Ok(listeners) => {
-                            if reply.is_closed() || *stopping.borrow() {
-                                continue;
+                    match command.apply(&mut reserved, statuses, &reply, stopping).await {
+                        Ok((report, tunnel)) => {
+                            if let Some(tunnel) = tunnel {
+                                active.push(run_tunnel(tunnel, tls, stopping, grace));
                             }
-                            let report = if add {
-                                format!(
-                                    "{}: added agent_listen={} tcp_listen={} agent=offline target=unverified\n",
-                                    candidate.name, listeners.agent_address, listeners.tcp_address
-                                )
-                            } else {
-                                format!("{}: preflight passed. Both listeners were available.\n", candidate.name)
-                            };
-                            if add {
-                                let tunnel = register(candidate, listeners, &mut reserved, statuses);
-                                active.push(run_tunnel(tunnel, tls, stopping));
-                            }
-                            Ok(report)
+                            let _ = reply.send(Ok(report));
                         }
-                        Err(error) => Err(error),
-                    };
-                    let _ = reply.send(result);
+                        Err(error) => {
+                            let _ = reply.send(Err(error));
+                        }
+                    }
                 }
             }
         }
@@ -265,30 +284,73 @@ struct ReadyTunnel {
     token: Arc<[u8]>,
     listeners: Listeners,
     status: Arc<diagnostics::Status>,
+    stop_request: oneshot::Receiver<()>,
+}
+
+struct TunnelExit {
+    name: String,
+    result: Result<()>,
 }
 
 async fn run_tunnel(
     tunnel: ReadyTunnel,
     tls: &TlsAcceptor,
     stopping: &watch::Receiver<bool>,
-) -> Result<()> {
+    grace: Duration,
+) -> TunnelExit {
     let prefix = format!("Tunnel {}: ", tunnel.name);
-    let result = tunnel
+    let (stop, draining) = watch::channel(false);
+    let serve = tunnel
         .listeners
-        .run(tls, &tunnel.token, &prefix, Some(&tunnel.status), stopping)
-        .await;
+        .run(tls, &tunnel.token, &prefix, Some(&tunnel.status), &draining);
+    tokio::pin!(serve);
+    let result = tokio::select! {
+        biased;
+        () = shutdown::requested(stopping) => {
+            stop.send_replace(true);
+            serve.await
+        }
+        Ok(()) = tunnel.stop_request => {
+            stop.send_replace(true);
+            match timeout(grace, &mut serve).await {
+                Ok(result) => result,
+                Err(_) => {
+                    eprintln!("{prefix}drain deadline reached; closing remaining connections");
+                    Ok(())
+                }
+            }
+        }
+        result = &mut serve => result,
+    };
     tunnel.status.stopped();
     if let Err(error) = &result
         && !*stopping.borrow()
     {
         eprintln!("{prefix}listener stopped: {error}");
     }
-    result
+    TunnelExit {
+        name: tunnel.name,
+        result,
+    }
 }
 
 struct Reservation {
     addresses: [SocketAddr; 2],
     token: Arc<[u8]>,
+    state: RunningState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lifecycle {
+    Stop,
+    Restart,
+}
+
+enum RunningState {
+    Running(oneshot::Sender<()>),
+    Draining(Lifecycle),
+    Stopped,
+    Failed,
 }
 
 type Reservations = BTreeMap<String, Reservation>;
@@ -301,9 +363,86 @@ struct Candidate {
 }
 
 struct ManagementRequest {
-    candidate: Candidate,
-    add: bool,
+    command: ManagementCommand,
     reply: oneshot::Sender<Result<String>>,
+}
+
+enum ManagementCommand {
+    Admission { candidate: Candidate, add: bool },
+    Lifecycle { name: String, action: Lifecycle },
+}
+
+impl ManagementCommand {
+    async fn apply(
+        self,
+        reserved: &mut Reservations,
+        statuses: &diagnostics::Statuses,
+        reply: &oneshot::Sender<Result<String>>,
+        stopping: &watch::Receiver<bool>,
+    ) -> Result<(String, Option<ReadyTunnel>)> {
+        match self {
+            Self::Admission { candidate, add } => {
+                let listeners = candidate.bind(reserved).await?;
+                if reply.is_closed() || *stopping.borrow() {
+                    return Err("Server stopped accepting this change".into());
+                }
+                if add {
+                    let report = format!(
+                        "{}: added agent_listen={} tcp_listen={} agent=offline target=unverified\n",
+                        candidate.name, listeners.agent_address, listeners.tcp_address
+                    );
+                    Ok((
+                        report,
+                        Some(register(candidate, listeners, reserved, statuses)),
+                    ))
+                } else {
+                    Ok((
+                        format!(
+                            "{}: preflight passed. Both listeners were available.\n",
+                            candidate.name
+                        ),
+                        None,
+                    ))
+                }
+            }
+            Self::Lifecycle { name, action } => {
+                let entry = reserved
+                    .get_mut(&name)
+                    .ok_or_else(|| format!("Unknown tunnel: {name}"))?;
+                match &entry.state {
+                    RunningState::Running(_) => {
+                        let status = statuses.lock().unwrap().get(&name).unwrap().clone();
+                        status.draining();
+                        let RunningState::Running(stop) =
+                            std::mem::replace(&mut entry.state, RunningState::Draining(action))
+                        else {
+                            unreachable!("entry is running")
+                        };
+                        let _ = stop.send(());
+                        Ok((
+                            format!("{name}: draining. Use status to check the tunnel.\n"),
+                            None,
+                        ))
+                    }
+                    RunningState::Draining(_) => {
+                        Err(format!("Tunnel {name} is already draining").into())
+                    }
+                    RunningState::Failed | RunningState::Stopped
+                        if action == Lifecycle::Restart =>
+                    {
+                        let tunnel = entry.restart(&name, statuses).await?;
+                        Ok((
+                            format!("{name}: restarted agent=offline target=unverified\n"),
+                            Some(tunnel),
+                        ))
+                    }
+                    RunningState::Failed | RunningState::Stopped => {
+                        Ok((format!("{name}: already stopped\n"), None))
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl Candidate {
@@ -368,27 +507,60 @@ fn register(
     reserved: &mut Reservations,
     statuses: &diagnostics::Statuses,
 ) -> ReadyTunnel {
-    let status = Arc::new(diagnostics::Status::listening(
-        listeners.agent_address,
-        listeners.tcp_address,
-        &listeners.tcp,
-    ));
-    reserved.insert(
-        candidate.name.clone(),
-        Reservation {
-            addresses: [listeners.agent_address, listeners.tcp_address],
-            token: candidate.token.clone(),
-        },
-    );
-    statuses
-        .lock()
-        .unwrap()
-        .insert(candidate.name.clone(), status.clone());
-    ReadyTunnel {
-        name: candidate.name,
+    let mut entry = Reservation {
+        addresses: [listeners.agent_address, listeners.tcp_address],
         token: candidate.token,
-        listeners,
-        status,
+        state: RunningState::Stopped,
+    };
+    let tunnel = entry.activate(&candidate.name, listeners, statuses);
+    reserved.insert(candidate.name, entry);
+    tunnel
+}
+
+impl Reservation {
+    fn activate(
+        &mut self,
+        name: &str,
+        listeners: Listeners,
+        statuses: &diagnostics::Statuses,
+    ) -> ReadyTunnel {
+        let status = Arc::new(diagnostics::Status::listening(
+            listeners.agent_address,
+            listeners.tcp_address,
+            &listeners.tcp,
+        ));
+        statuses.lock().unwrap().insert(name.into(), status.clone());
+        let (stop, stop_request) = oneshot::channel();
+        self.state = RunningState::Running(stop);
+        ReadyTunnel {
+            name: name.into(),
+            token: self.token.clone(),
+            listeners,
+            status,
+            stop_request,
+        }
+    }
+
+    async fn restart(
+        &mut self,
+        name: &str,
+        statuses: &diagnostics::Statuses,
+    ) -> Result<ReadyTunnel> {
+        let [agent, tcp] = self.addresses;
+        match Listeners::bind(agent, tcp).await {
+            Ok(listeners) => Ok(self.activate(name, listeners, statuses)),
+            Err(error) => {
+                eprintln!("Tunnel {name}: restart failed: {error}");
+                statuses.lock().unwrap().insert(
+                    name.into(),
+                    Arc::new(diagnostics::Status::failed(format!(
+                        "restart failed: {error}"
+                    ))),
+                );
+                self.state = RunningState::Stopped;
+                Err(error)
+            }
+        }
     }
 }
 
