@@ -13,6 +13,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use super::{Event, Listeners, Status, Statuses};
+use crate::server::config::read_token_file;
 use crate::server::{
     Candidate, Lifecycle, ManagementCommand, ManagementRequest, USAGE, config::valid_name,
 };
@@ -130,7 +131,10 @@ pub(in crate::server) async fn query(args: &[OsString]) -> Result<u8> {
             match (command.to_str(), fields.as_deref()) {
                 (Some("status"), Some([])) => (socket, "status\n".into()),
                 (
-                    Some(command @ ("status" | "check" | "preflight" | "add" | "stop" | "restart")),
+                    Some(
+                        command @ ("status" | "check" | "preflight" | "add" | "stop" | "restart"
+                        | "rotate"),
+                    ),
                     Some([name]),
                 ) if valid_name(name) => (socket, format!("{command} {name}\n")),
                 (Some("check"), Some([name, "--http-path", path]))
@@ -168,7 +172,9 @@ pub(in crate::server) async fn query(args: &[OsString]) -> Result<u8> {
         Ok(result) => result.context("Server diagnostics unavailable (verify the Server is running with this socket enabled)"),
         Err(_) => Err("Server diagnostics unavailable: query timed out".into()),
     };
-    let (code, report) = if matches!(args[0].to_str(), Some("add" | "stop" | "restart")) {
+    let (code, report) = if args[0] == "rotate" {
+        reply.context("rotation outcome unconfirmed. Check status, then verify which credential authenticates before changing the file again")?
+    } else if matches!(args[0].to_str(), Some("add" | "stop" | "restart")) {
         reply.context(&format!(
             "{} outcome unconfirmed. Use status to check the tunnel before retrying",
             args[0].to_string_lossy()
@@ -253,6 +259,12 @@ async fn respond(
                 }
             }
         }
+        (Some("rotate"), Some(name), None, None, None) if valid_name(name) => {
+            match rotate_tunnel(name, statuses, requests, read_slot).await {
+                Ok(report) => (0, report),
+                Err(error) => (1, format!("{name}: rotate failed: {error}\n")),
+            }
+        }
         (Some(command @ ("stop" | "restart")), Some(name), None, None, None)
             if valid_name(name) =>
         {
@@ -284,25 +296,65 @@ async fn manage_tunnel(
     requests: &mpsc::Sender<ManagementRequest>,
     read_slot: &Arc<Semaphore>,
 ) -> Result<String> {
+    let config = config.to_owned();
+    let name = name.to_owned();
+    let candidate = read_from_disk(read_slot, move || Candidate::read(&config, &name)).await?;
+    request_management(ManagementCommand::Admission { candidate, add }, requests).await
+}
+
+async fn rotate_tunnel(
+    name: &str,
+    statuses: &Statuses,
+    requests: &mpsc::Sender<ManagementRequest>,
+    read_slot: &Arc<Semaphore>,
+) -> Result<String> {
+    let status = statuses
+        .lock()
+        .unwrap()
+        .get(name)
+        .cloned()
+        .ok_or_else(|| format!("Unknown tunnel: {name}"))?;
+    if matches!(
+        status.change.lock().unwrap().0,
+        Event::StartupFailed | Event::Stopped | Event::Draining
+    ) {
+        return Err(format!("Tunnel {name} must be running to rotate its credential").into());
+    }
+    let path = status.token_file.clone().ok_or(
+        "token_env credentials require restarting the Server with the updated process environment",
+    )?;
+    let token = read_from_disk(read_slot, move || read_token_file(&path)).await?;
+    request_management(
+        ManagementCommand::Rotate {
+            name: name.into(),
+            status,
+            token: token.into(),
+        },
+        requests,
+    )
+    .await
+}
+
+async fn read_from_disk<T: Send + 'static>(
+    read_slot: &Arc<Semaphore>,
+    read: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
     let permit = read_slot
         .clone()
         .try_acquire_owned()
         .map_err(|_| "another tunnel configuration read is still in progress")?;
-    let config = config.to_owned();
-    let name = name.to_owned();
-    let (loaded, candidate) = oneshot::channel();
+    let (loaded, result) = oneshot::channel();
     // File reads can outlive a diagnostics timeout. Keep at most one worker
     // and detach it from the Tokio runtime so a stuck read can't delay exit.
     thread::Builder::new()
         .name("tunnel-config-reader".into())
         .spawn(move || {
-            let result = Candidate::read(&config, &name);
+            let result = read();
             drop(permit);
             let _ = loaded.send(result);
         })
         .context("start tunnel configuration reader")?;
-    let candidate = candidate.await.context("read tunnel entry")??;
-    request_management(ManagementCommand::Admission { candidate, add }, requests).await
+    result.await.context("receive tunnel configuration read")?
 }
 
 async fn request_management(

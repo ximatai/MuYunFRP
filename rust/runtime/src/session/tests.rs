@@ -165,7 +165,7 @@ struct ServerSession {
     task: JoinHandle<Result<()>>,
     address: SocketAddr,
     outgoing: Outgoing,
-    stop: watch::Sender<bool>,
+    stop: watch::Sender<shutdown::Drain>,
 }
 
 impl ServerSession {
@@ -175,7 +175,7 @@ impl ServerSession {
         let (peer, runtime, gate) = wss_pair().await?;
         let (outgoing, queue) = Outgoing::channel(TEST_RELAY_SLOTS, TEST_QUEUE);
         let session = Session::new(outgoing.clone(), "");
-        let (stop, stopping) = watch::channel(false);
+        let (stop, stopping) = watch::channel(shutdown::Drain::Accepting);
         let task = tokio::spawn(async move {
             let mut listener = Some(Arc::new(listener));
             drive(
@@ -241,7 +241,7 @@ async fn drain_preserves_a_pending_open_and_flushes_the_last_data_and_fin() -> R
     timeout(DEADLINE, async {
         let mut server = ServerSession::start().await?;
         let mut client = server.open(1).await?;
-        server.stop.send_replace(true);
+        server.stop.send_replace(shutdown::Drain::Stop);
         server.gate.block();
 
         // The Agent's dial was still pending at shutdown. Finish it and keep
@@ -645,7 +645,7 @@ async fn quiet_tcp_proxy_partition_reaps_both_sessions_and_their_streams() -> Re
         let agent_task = tokio::spawn(run(agent_ws, Side::Agent(target.local_addr()?)));
         let server_task = tokio::spawn(async move {
             let mut tcp = Some(Arc::new(tcp));
-            let (_stop, stopping) = watch::channel(false);
+            let (_stop, stopping) = watch::channel(shutdown::Drain::Accepting);
             run(server_ws, Side::Server(&mut tcp, &stopping, "")).await
         });
 

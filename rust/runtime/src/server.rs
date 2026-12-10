@@ -5,7 +5,7 @@ pub(crate) mod shutdown;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,6 +22,7 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObj
 use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_tungstenite::{WebSocketStream, accept_async_with_config};
 
+use self::shutdown::Drain;
 use crate::{Context, DEADLINE, Error, Result, loopback, next_binary, session, token, ws_config};
 
 async fn accept_authenticated(
@@ -65,7 +66,7 @@ const USAGE: &str = "usage: muyun-frp-server <agent-listen> <tcp-listen> <cert-p
        muyun-frp-server --config <file.toml>
        muyun-frp-server status --socket <path> [tunnel]
        muyun-frp-server check --socket <path> <tunnel> [--http-path </path> [--http-host <host[:port]>]]
-       muyun-frp-server <preflight|add|stop|restart> --socket <path> <tunnel>";
+       muyun-frp-server <preflight|add|stop|restart|rotate> --socket <path> <tunnel>";
 
 pub async fn server(args: impl Iterator<Item = OsString>) -> Result<()> {
     launch(&args.collect::<Vec<_>>()).await
@@ -76,7 +77,7 @@ pub async fn server_command(args: impl Iterator<Item = OsString>) -> u8 {
     if args.first().is_some_and(|arg| {
         matches!(
             arg.to_str(),
-            Some("status" | "check" | "preflight" | "add" | "stop" | "restart")
+            Some("status" | "check" | "preflight" | "add" | "stop" | "restart" | "rotate")
         )
     }) {
         return match diagnostics::query(&args).await {
@@ -102,7 +103,16 @@ async fn launch(args: &[OsString]) -> Result<()> {
         [agent, tcp, cert, key]
             if !matches!(
                 agent.to_str(),
-                Some("--config" | "status" | "check" | "preflight" | "add" | "stop" | "restart")
+                Some(
+                    "--config"
+                        | "status"
+                        | "check"
+                        | "preflight"
+                        | "add"
+                        | "stop"
+                        | "restart"
+                        | "rotate"
+                )
             ) =>
         {
             let agent = loopback(agent, "Agent listen address")?;
@@ -111,7 +121,7 @@ async fn launch(args: &[OsString]) -> Result<()> {
             let tls = load_tls(cert, key)?;
             let signal = shutdown::signal()?;
             let listeners = Listeners::bind(agent, tcp).await?;
-            let (stop, stopping) = watch::channel(false);
+            let (stop, stopping) = watch::channel(Drain::Accepting);
             shutdown::run(
                 signal,
                 config::Config::DEFAULT_SHUTDOWN_GRACE,
@@ -150,7 +160,7 @@ async fn configured(path: &Path) -> Result<()> {
     }
     let statuses = Mutex::new(BTreeMap::new());
     let mut reserved = BTreeMap::new();
-    let (stop, stopping) = watch::channel(false);
+    let (stop, stopping) = watch::channel(Drain::Accepting);
     let stopping = &stopping;
     let tls = &tls;
     let mut active = FuturesUnordered::new();
@@ -197,7 +207,7 @@ async fn configured(path: &Path) -> Result<()> {
         tokio::pin!(shutdown);
         loop {
             if active.is_empty()
-                && (*stopping.borrow()
+                && (stopping.borrow().requested()
                     || !management_open
                     || !reserved
                         .values()
@@ -207,22 +217,29 @@ async fn configured(path: &Path) -> Result<()> {
             }
             tokio::select! {
                 biased;
-                () = &mut shutdown, if active.is_empty() => break,
+                _ = &mut shutdown, if active.is_empty() => break,
                 Some(exit) = active.next(), if !active.is_empty() => {
                     let entry = reserved.get_mut(&exit.name).unwrap();
                     let state = std::mem::replace(&mut entry.state, RunningState::Failed);
-                    if *stopping.borrow() {
+                    if stopping.borrow().requested() {
                         interrupted |= exit.result.is_err();
                     } else if let RunningState::Draining(action) = state {
                         entry.state = RunningState::Stopped;
-                        if action == Lifecycle::Restart
-                            && let Ok(tunnel) = entry.restart(&exit.name, statuses).await
-                        {
+                        let next = match action {
+                            Lifecycle::Stop => None,
+                            Lifecycle::Restart => entry.restart(&exit.name, statuses).await.ok(),
+                            Lifecycle::Rotate(token) => {
+                                let listeners = exit.listeners.expect("rotation retains listeners");
+                                entry.token = token;
+                                Some(entry.activate(&exit.name, listeners, statuses))
+                            }
+                        };
+                        if let Some(tunnel) = next {
                             active.push(run_tunnel(tunnel, tls, stopping, grace));
                         }
                     }
                 }
-                request = pending_requests.recv(), if management_open && !*stopping.borrow() => {
+                request = pending_requests.recv(), if management_open && !stopping.borrow().requested() => {
                     let Some(ManagementRequest { command, reply }) = request else {
                         management_open = false;
                         continue;
@@ -244,7 +261,7 @@ async fn configured(path: &Path) -> Result<()> {
                 }
             }
         }
-        if !*stopping.borrow() {
+        if !stopping.borrow().requested() {
             Err("all configured tunnel listeners stopped".into())
         } else if interrupted {
             Err("one or more tunnel sessions ended during shutdown".into())
@@ -259,7 +276,7 @@ async fn configured(path: &Path) -> Result<()> {
                 let diagnostics = async {
                     tokio::select! {
                         biased;
-                        () = shutdown::requested(stopping) => {}
+                        _ = shutdown::requested(stopping) => {}
                         result = endpoint.serve(statuses, path, requests) => {
                             if let Err(error) = result {
                                 eprintln!("Server diagnostics stopped: {error}");
@@ -284,60 +301,82 @@ struct ReadyTunnel {
     token: Arc<[u8]>,
     listeners: Listeners,
     status: Arc<diagnostics::Status>,
-    stop_request: oneshot::Receiver<()>,
+    stop_request: oneshot::Receiver<Drain>,
 }
 
 struct TunnelExit {
     name: String,
+    listeners: Option<Listeners>,
     result: Result<()>,
 }
 
 async fn run_tunnel(
     tunnel: ReadyTunnel,
     tls: &TlsAcceptor,
-    stopping: &watch::Receiver<bool>,
+    stopping: &watch::Receiver<Drain>,
     grace: Duration,
 ) -> TunnelExit {
     let prefix = format!("Tunnel {}: ", tunnel.name);
-    let (stop, draining) = watch::channel(false);
-    let serve = tunnel
-        .listeners
+    let (stop, draining) = watch::channel(Drain::Accepting);
+    let listeners = tunnel.listeners;
+    let serve = listeners
+        .clone()
         .run(tls, &tunnel.token, &prefix, Some(&tunnel.status), &draining);
     tokio::pin!(serve);
-    let result = tokio::select! {
+    let (result, listeners) = tokio::select! {
         biased;
-        () = shutdown::requested(stopping) => {
-            stop.send_replace(true);
-            serve.await
+        _ = shutdown::requested(stopping) => {
+            drop(listeners);
+            stop.send_replace(Drain::Stop);
+            (serve.await, None)
         }
-        Ok(()) = tunnel.stop_request => {
-            stop.send_replace(true);
+        Ok(mode) = tunnel.stop_request => {
+            // Rotation keeps the bound sockets across the drain, allowing
+            // cutover without a new bind or a window for another process.
+            let retained = (mode == Drain::Rotate).then_some(listeners);
+            stop.send_replace(mode);
+            let drain = async {
+                if let Some(listeners) = &retained {
+                    tokio::select! {
+                        biased;
+                        result = &mut serve => return result,
+                        _ = reject_connections(&listeners.agent) => {},
+                        _ = reject_connections(&listeners.tcp) => {},
+                    }
+                }
+                (&mut serve).await
+            };
             tokio::select! {
                 biased;
-                // The process deadline now owns this drain. Drop only the
-                // tunnel timer and continue polling the same session.
-                () = shutdown::requested(stopping) => serve.await,
-                result = timeout(grace, &mut serve) => {
-                    match result {
+                // Process shutdown takes ownership of the deadline and
+                // releases any sockets retained for rotation.
+                _ = shutdown::requested(stopping) => {
+                    drop(retained);
+                    (serve.await, None)
+                }
+                result = timeout(grace, drain) => {
+                    let result = match result {
                         Ok(result) => result,
                         Err(_) => {
                             eprintln!("{prefix}drain deadline reached; closing remaining connections");
                             Ok(())
                         }
-                    }
+                    };
+                    (result, retained)
                 }
             }
         }
-        result = &mut serve => result,
+        result = &mut serve => (result, None),
     };
     tunnel.status.stopped();
     if let Err(error) = &result
-        && !*stopping.borrow()
+        && !stopping.borrow().requested()
     {
         eprintln!("{prefix}listener stopped: {error}");
     }
     TunnelExit {
         name: tunnel.name,
+        listeners,
         result,
     }
 }
@@ -346,16 +385,17 @@ struct Reservation {
     addresses: [SocketAddr; 2],
     token: Arc<[u8]>,
     state: RunningState,
+    token_file: Option<PathBuf>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Lifecycle {
     Stop,
     Restart,
+    Rotate(Arc<[u8]>),
 }
 
 enum RunningState {
-    Running(oneshot::Sender<()>),
+    Running(oneshot::Sender<Drain>),
     Draining(Lifecycle),
     Stopped,
     Failed,
@@ -368,6 +408,7 @@ struct Candidate {
     agent: SocketAddr,
     tcp: SocketAddr,
     token: Arc<[u8]>,
+    token_file: Option<PathBuf>,
 }
 
 struct ManagementRequest {
@@ -376,8 +417,19 @@ struct ManagementRequest {
 }
 
 enum ManagementCommand {
-    Admission { candidate: Candidate, add: bool },
-    Lifecycle { name: String, action: Lifecycle },
+    Admission {
+        candidate: Candidate,
+        add: bool,
+    },
+    Lifecycle {
+        name: String,
+        action: Lifecycle,
+    },
+    Rotate {
+        name: String,
+        status: Arc<diagnostics::Status>,
+        token: Arc<[u8]>,
+    },
 }
 
 impl ManagementCommand {
@@ -386,12 +438,12 @@ impl ManagementCommand {
         reserved: &mut Reservations,
         statuses: &diagnostics::Statuses,
         reply: &oneshot::Sender<Result<String>>,
-        stopping: &watch::Receiver<bool>,
+        stopping: &watch::Receiver<Drain>,
     ) -> Result<(String, Option<ReadyTunnel>)> {
         match self {
             Self::Admission { candidate, add } => {
                 let listeners = candidate.bind(reserved).await?;
-                if reply.is_closed() || *stopping.borrow() {
+                if reply.is_closed() || stopping.borrow().requested() {
                     return Err("Server stopped accepting this change".into());
                 }
                 if add {
@@ -420,13 +472,7 @@ impl ManagementCommand {
                 match &entry.state {
                     RunningState::Running(_) => {
                         let status = statuses.lock().unwrap().get(&name).unwrap().clone();
-                        status.draining();
-                        let RunningState::Running(stop) =
-                            std::mem::replace(&mut entry.state, RunningState::Draining(action))
-                        else {
-                            unreachable!("entry is running")
-                        };
-                        let _ = stop.send(());
+                        entry.begin_drain(&status, action);
                         Ok((
                             format!("{name}: draining. Use status to check the tunnel.\n"),
                             None,
@@ -436,7 +482,7 @@ impl ManagementCommand {
                         Err(format!("Tunnel {name} is already draining").into())
                     }
                     RunningState::Failed | RunningState::Stopped
-                        if action == Lifecycle::Restart =>
+                        if matches!(action, Lifecycle::Restart) =>
                     {
                         let tunnel = entry.restart(&name, statuses).await?;
                         Ok((
@@ -449,6 +495,43 @@ impl ManagementCommand {
                     }
                 }
             }
+            Self::Rotate {
+                name,
+                status,
+                token,
+            } => {
+                let entry = reserved
+                    .get(&name)
+                    .ok_or_else(|| format!("Unknown tunnel: {name}"))?;
+                if !matches!(entry.state, RunningState::Running(_)) {
+                    return Err(
+                        format!("Tunnel {name} must be running to rotate its credential").into(),
+                    );
+                }
+                if !Arc::ptr_eq(&status, statuses.lock().unwrap().get(&name).unwrap()) {
+                    return Err(format!(
+                        "Tunnel {name} changed during the credential read; retry rotation"
+                    )
+                    .into());
+                }
+                if bool::from(entry.token.ct_eq(&token)) {
+                    return Ok((
+                        format!("{name}: credential already applied. No drain started.\n"),
+                        None,
+                    ));
+                }
+                check_token_conflict(reserved, &token)?;
+                reserved
+                    .get_mut(&name)
+                    .unwrap()
+                    .begin_drain(&status, Lifecycle::Rotate(token));
+                Ok((
+                    format!(
+                        "{name}: credential rotation scheduled; draining. Use status to check the tunnel.\n"
+                    ),
+                    None,
+                ))
+            }
         }
     }
 }
@@ -459,11 +542,13 @@ impl Candidate {
         if agent == tcp && agent.port() != 0 {
             return Err(format!("Agent and TCP listeners both request {agent}").into());
         }
+        let (token, token_file) = tunnel.read_token(directory)?;
         Ok(Self {
             name: tunnel.name.clone(),
             agent,
             tcp,
-            token: tunnel.read_token(directory)?.into(),
+            token: token.into(),
+            token_file,
         })
     }
 
@@ -499,14 +584,23 @@ impl Candidate {
                 );
             }
         }
-        if let Some((name, _)) = reserved
-            .iter()
-            .find(|(_, reservation)| bool::from(reservation.token.ct_eq(&self.token)))
-        {
-            return Err(format!("credential matches tunnel {name}").into());
-        }
+        check_token_conflict(reserved, &self.token)?;
         Listeners::bind(self.agent, self.tcp).await
     }
+}
+
+fn check_token_conflict(reserved: &Reservations, token: &[u8]) -> Result<()> {
+    for (name, reservation) in reserved {
+        let matches_current = bool::from(reservation.token.ct_eq(token));
+        let matches_pending = match &reservation.state {
+            RunningState::Draining(Lifecycle::Rotate(pending)) => bool::from(pending.ct_eq(token)),
+            _ => false,
+        };
+        if matches_current || matches_pending {
+            return Err(format!("credential matches tunnel {name}").into());
+        }
+    }
+    Ok(())
 }
 
 fn register(
@@ -518,6 +612,7 @@ fn register(
     let mut entry = Reservation {
         addresses: [listeners.agent_address, listeners.tcp_address],
         token: candidate.token,
+        token_file: candidate.token_file,
         state: RunningState::Stopped,
     };
     let tunnel = entry.activate(&candidate.name, listeners, statuses);
@@ -526,6 +621,21 @@ fn register(
 }
 
 impl Reservation {
+    fn begin_drain(&mut self, status: &diagnostics::Status, action: Lifecycle) {
+        let mode = if matches!(action, Lifecycle::Rotate(_)) {
+            Drain::Rotate
+        } else {
+            Drain::Stop
+        };
+        let RunningState::Running(stop) =
+            std::mem::replace(&mut self.state, RunningState::Draining(action))
+        else {
+            unreachable!("entry is running")
+        };
+        status.draining();
+        let _ = stop.send(mode);
+    }
+
     fn activate(
         &mut self,
         name: &str,
@@ -536,6 +646,7 @@ impl Reservation {
             listeners.agent_address,
             listeners.tcp_address,
             &listeners.tcp,
+            self.token_file.clone(),
         ));
         statuses.lock().unwrap().insert(name.into(), status.clone());
         let (stop, stop_request) = oneshot::channel();
@@ -572,8 +683,9 @@ impl Reservation {
     }
 }
 
+#[derive(Clone)]
 struct Listeners {
-    agent: TcpListener,
+    agent: Arc<TcpListener>,
     tcp: Arc<TcpListener>,
     agent_address: SocketAddr,
     tcp_address: SocketAddr,
@@ -590,7 +702,7 @@ impl Listeners {
         Ok(Self {
             agent_address: agent_listener.local_addr()?,
             tcp_address: tcp_listener.local_addr()?,
-            agent: agent_listener,
+            agent: Arc::new(agent_listener),
             tcp: Arc::new(tcp_listener),
         })
     }
@@ -601,7 +713,7 @@ impl Listeners {
         token: &[u8],
         log_prefix: &str,
         status: Option<&diagnostics::Status>,
-        stopping: &watch::Receiver<bool>,
+        stopping: &watch::Receiver<Drain>,
     ) -> Result<()> {
         let Self {
             agent,
@@ -618,7 +730,7 @@ impl Listeners {
         loop {
             let ws = tokio::select! {
                 biased;
-                () = &mut stopping_requested => return Ok(()),
+                _ = &mut stopping_requested => return Ok(()),
                 result = accept_authenticated(&agent, tls, token, log_prefix) => result?,
                 result = reject_connections(tcp.as_deref().unwrap()) => return result.context("accept TCP without Agent"),
             };
@@ -632,7 +744,7 @@ impl Listeners {
                 tokio::pin!(session);
                 tokio::select! {
                     biased;
-                    () = &mut stopping_requested => {
+                    _ = &mut stopping_requested => {
                         drop(agent);
                         let result = session.await;
                         if let Err(error) = &result {

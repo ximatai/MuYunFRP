@@ -158,7 +158,7 @@ MUYUN_FRP_TOKEN="$(cat "$config_dir/beta.token")" target/debug/muyun-frp-agent -
 - 配置文件无法读取、TOML 或字段结构错误、缺少隧道、名称缺失或无效，以及共享 TLS 配置错误会使 Server 退出。名称允许 1 至 64 个 ASCII 字母、数字、连字符或下划线，区分大小写。
 - 重复名称的条目均跳过。按文件顺序启动，先成功启动的隧道保留监听地址和凭据。后续隧道出现监听地址冲突或 token 值重复时跳过，并报告已有隧道名。
 - 地址或凭据无效、端口被占用等启动问题仅影响对应隧道。第二个监听绑定失败时立即关闭第一个监听。只要有一条隧道成功启动，Server 就继续运行。全部启动失败时返回非零退出码。
-- 修改已启动的隧道或共享 TLS 等进程配置时，通过重启 Server 重新加载整份文件。带 `--reconnect` 的 Agent 会重新连接，业务客户端可在入口恢复后建立新连接。
+- 修改已启动隧道的监听配置、凭据来源或共享 TLS 等进程配置时，通过重启 Server 重新加载整份文件。文件型凭据的内容可以[按隧道在线轮换](#轮换单条隧道的凭据)。带 `--reconnect` 的 Agent 会重新连接，业务客户端可在入口恢复后建立新连接。
 
 ### 在线新增一条隧道
 
@@ -190,11 +190,29 @@ target/debug/muyun-frp-server restart --socket "$config_dir/admin/frp.sock" gamm
 
 看到命令返回 `draining` 表示排空已发起，可用 `status` 跟踪后续的 `draining`、`stopped`、`ready` 或带原因的失败状态。操作沿用现有运行时配置，TOML 文件保持原样。整进程重启后仍按 TOML 启动各条目；要在整进程重启后继续停用某条隧道，请从文件中移除对应条目。
 
+### 轮换单条隧道的凭据
+
+启用本机诊断后，可以轮换已运行隧道的 `token_file`。Server 读取该隧道启动或在线新增时记录的文件路径。预先在同一目录准备只有 Server 用户可读的临时文件，写入完整的新凭据，再原子替换原文件。保留旧值，以便需要时恢复。以下示例假设 `beta.token.new` 已准备好。
+
+```sh
+mv -f "$config_dir/beta.token.new" "$config_dir/beta.token"
+target/debug/muyun-frp-server rotate --socket "$config_dir/admin/frp.sock" beta
+target/debug/muyun-frp-server status --socket "$config_dir/admin/frp.sock" beta
+```
+
+Server 完整读取并校验文件后才排空该隧道。候选值须与其他已接纳隧道的当前凭据及待轮换凭据不同。已停止或正在排空的隧道须先回到 `ready`。若文件值已经应用，命令成功返回且无需排空。
+
+返回 `rotation scheduled; draining` 表示已安排切换。排空期间原端口继续保留，新连接会被关闭，已接纳流可以在 `shutdown_grace_seconds` 内继续传输。排空结束或到期后，同一地址开始接受使用新凭据的 Agent，旧凭据失效。请在 `status` 显示 `ready` 后，用新凭据启动 Agent 并验证实际转发。轮换不会替换现有 Agent 进程。其他隧道照常接受新流并服务现有流。
+
+读取或校验失败时，命令返回 `1`，运行中隧道继续使用原凭据，磁盘文件仍保留操作者写入的值。可以修正文件并再次应用，也可以原子恢复旧值。诊断连接异常时，CLI 返回 `2`，操作可能已经生效。先用 `status` 等待排空结束，再用计划中的凭据验证鉴权和转发。若确认要回退，原子写回旧值并再次执行 `rotate`，然后复验。Server 重启时读取磁盘上的 TOML 和凭据文件，包括已写入但尚未成功在线应用的值。
+
+使用 `token_env` 的隧道需更新 Server 的启动环境并重启 Server，同时更新对应 Agent 的 `MUYUN_FRP_TOKEN`。已启动隧道的地址或 `token_file` 路径变更也须重启 Server 才会载入。
+
 ## 计划停止和重启
 
 Unix Server 收到 `SIGTERM` 或 `SIGINT` 后，关闭 Agent 和业务 TCP 监听。已接纳的 TCP 流可以继续拨号和双向传输，保留数据与 FIN 的顺序。所有隧道共用同一个排空期限。所有会话提早排空时，Server 记录 `drain complete` 并以退出码 `0` 退出。如果排空期间 Agent 会话异常结束，Server 记录受影响的隧道，让其他隧道继续排空，并在期限内结束时记录 `drain interrupted`、返回 `1`。全局期限到达时仍返回 `0`，记录 `drain deadline reached` 并关闭剩余连接。排空中被中止的客户端连接若尚未转发响应方向的 FIN，会收到 TCP 重置。已转发的半关闭仍保留。
 
-整进程停机开始时，已经在单独排空的隧道也使用上述全局期限；待执行的单隧道重启不会再开启监听。
+整进程停机开始时，已经在单独排空的隧道也使用上述全局期限；待执行的单隧道重启和凭据轮换都不会再开启监听。
 
 默认期限是 30 秒，位置参数入口使用此默认值。TOML 可在第一个 `[[tunnels]]` 之前设置整数 `shutdown_grace_seconds`，范围为 1 至 300 秒。
 
@@ -277,6 +295,7 @@ python3 -B server/tests/run_session_recovery.py
 python3 -B server/tests/run_multi_tunnel.py
 python3 -B server/tests/run_tunnel_diagnostics.py
 python3 -B server/tests/run_graceful_shutdown.py
+python3 -B server/tests/run_token_rotation.py
 ```
 
 脚本断言错误 token、未知 CA 和错误证书名称会被拒绝，第二个 Agent 无法加入已占用的会话。它验证目标拨号失败后可以继续开流，检查 32 条并发流的接纳上限，并在第三条流因目标停读而积压时验证另外两条流的完整请求、响应和 TCP 半关闭。慢目标恢复后校验已发送的全部字节。两次进程终止分别验证 Server 关闭业务客户端连接和 Agent 关闭目标连接。Runtime 测试还用可控时钟及回环代理验证空闲探测、错误 Pong、写入期限和无 FIN/RST 的双向阻断。

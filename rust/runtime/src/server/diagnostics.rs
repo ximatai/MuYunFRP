@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::net::SocketAddr;
 #[cfg(not(unix))]
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
@@ -48,6 +49,7 @@ pub(super) async fn query(_: &[OsString]) -> Result<u8> {
 }
 
 pub(super) struct Status {
+    pub(super) token_file: Option<PathBuf>,
     listeners: Listeners,
     change: Mutex<(Event, Instant)>,
 }
@@ -72,8 +74,14 @@ enum Event {
 }
 
 impl Status {
-    pub fn listening(agent: SocketAddr, tcp: SocketAddr, listener: &Arc<TcpListener>) -> Self {
+    pub fn listening(
+        agent: SocketAddr,
+        tcp: SocketAddr,
+        listener: &Arc<TcpListener>,
+        token_file: Option<PathBuf>,
+    ) -> Self {
         Self {
+            token_file,
             listeners: Listeners::Bound {
                 agent,
                 tcp,
@@ -85,6 +93,7 @@ impl Status {
 
     pub fn failed(reason: String) -> Self {
         Self {
+            token_file: None,
             listeners: Listeners::Failed(reason),
             change: Mutex::new((Event::StartupFailed, Instant::now())),
         }

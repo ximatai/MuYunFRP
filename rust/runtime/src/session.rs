@@ -23,7 +23,7 @@ use crate::{DEADLINE, Result, flow};
 pub(crate) enum Side<'a> {
     Server(
         &'a mut Option<Arc<TcpListener>>,
-        &'a watch::Receiver<bool>,
+        &'a watch::Receiver<shutdown::Drain>,
         &'a str,
     ),
     Agent(SocketAddr),
@@ -369,13 +369,18 @@ async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
             }
             tokio::select! {
                 biased;
-                () = &mut shutdown, if !draining => {
+                mode = &mut shutdown, if !draining => {
                     let Side::Server(listener, ..) = &mut side else {
                         unreachable!("only Server receives a process drain request");
                     };
                     listener.take();
                     draining = true;
-                    eprintln!("{}Listeners closed; draining admitted streams", session.log_prefix);
+                    let boundary = if mode == shutdown::Drain::Rotate {
+                        "Admission paused for credential rotation"
+                    } else {
+                        "Listeners closed"
+                    };
+                    eprintln!("{}{boundary}; draining admitted streams", session.log_prefix);
                 }
                 // Reap aborted work before accepting more opens.
                 Some((id, completion)) = session.work.next() => session.complete(id, completion)?,

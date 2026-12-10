@@ -1,7 +1,9 @@
 use std::ffi::OsStr;
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::net::SocketAddr;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -84,36 +86,26 @@ pub(super) fn valid_name(name: &str) -> bool {
 }
 
 impl Tunnel {
-    pub fn read_token(&self, directory: &Path) -> Result<Vec<u8>> {
-        let token = match (&self.token_env, &self.token_file) {
+    pub fn read_token(&self, directory: &Path) -> Result<(Vec<u8>, Option<PathBuf>)> {
+        match (&self.token_env, &self.token_file) {
             (Some(name), None) => {
                 if name.is_empty() || name.contains(['=', '\0']) {
                     return Err("token_env is invalid".into());
                 }
-                std::env::var_os(name)
+                let token = std::env::var_os(name)
                     .ok_or("token_env is unset")?
                     .as_encoded_bytes()
-                    .to_vec()
+                    .to_vec();
+                validate_token(&token)?;
+                Ok((token, None))
             }
             (None, Some(path)) => {
-                let path = directory.join(path);
-                if !fs::metadata(&path).context("inspect token_file")?.is_file() {
-                    return Err("token_file must be a regular file".into());
-                }
-                let mut bytes = Vec::new();
-                File::open(path)
-                    .context("open token_file")?
-                    .take((MAX_TOKEN + 1) as u64)
-                    .read_to_end(&mut bytes)
-                    .context("read token_file")?;
-                bytes
+                let path =
+                    std::path::absolute(directory.join(path)).context("resolve token_file path")?;
+                Ok((read_token_file(&path)?, Some(path)))
             }
-            _ => return Err("specify exactly one of token_env or token_file".into()),
-        };
-        if !(1..=MAX_TOKEN).contains(&token.len()) {
-            return Err(format!("tunnel token must be 1 to {MAX_TOKEN} bytes").into());
+            _ => Err("specify exactly one of token_env or token_file".into()),
         }
-        Ok(token)
     }
 
     pub fn listeners(&self) -> Result<(SocketAddr, SocketAddr)> {
@@ -122,4 +114,33 @@ impl Tunnel {
             loopback(OsStr::new(&self.tcp_listen), "TCP listen address")?,
         ))
     }
+}
+
+pub(super) fn read_token_file(path: &Path) -> Result<Vec<u8>> {
+    if !fs::metadata(path).context("inspect token_file")?.is_file() {
+        return Err("token_file must be a regular file".into());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    // A FIFO installed in place of the credential must not block open,
+    // including when it replaces the path just before this call.
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let file = options.open(path).context("open token_file")?;
+    if !file.metadata().context("inspect token_file")?.is_file() {
+        return Err("token_file must be a regular file".into());
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_TOKEN + 1) as u64)
+        .read_to_end(&mut bytes)
+        .context("read token_file")?;
+    validate_token(&bytes)?;
+    Ok(bytes)
+}
+
+fn validate_token(bytes: &[u8]) -> Result<()> {
+    if !(1..=MAX_TOKEN).contains(&bytes.len()) {
+        return Err(format!("tunnel token must be 1 to {MAX_TOKEN} bytes").into());
+    }
+    Ok(())
 }

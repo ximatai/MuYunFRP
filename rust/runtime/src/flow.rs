@@ -8,16 +8,17 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
+use crate::server::shutdown::Drain;
 use crate::session::Outgoing;
 
 pub(crate) struct RelaySocket {
     tcp: TcpStream,
-    stopping: Option<watch::Receiver<bool>>,
+    stopping: Option<watch::Receiver<Drain>>,
     forwarded_fin: bool,
 }
 
 impl RelaySocket {
-    pub(crate) fn new(tcp: TcpStream, stopping: Option<watch::Receiver<bool>>) -> Self {
+    pub(crate) fn new(tcp: TcpStream, stopping: Option<watch::Receiver<Drain>>) -> Self {
         Self {
             tcp,
             stopping,
@@ -31,7 +32,10 @@ impl Drop for RelaySocket {
         // Cancellation during Server drain must not manufacture a clean EOF
         // for a response whose DATA and FIN were not delivered to TCP.
         if !self.forwarded_fin
-            && self.stopping.as_ref().is_some_and(|stop| *stop.borrow())
+            && self
+                .stopping
+                .as_ref()
+                .is_some_and(|stop| stop.borrow().requested())
             && let Err(error) = self.tcp.set_zero_linger()
         {
             eprintln!("Server: configure abortive TCP close during drain: {error}");

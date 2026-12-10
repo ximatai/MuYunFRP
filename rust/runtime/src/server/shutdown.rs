@@ -6,8 +6,24 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::{Context, Result};
 
-pub(crate) async fn requested(stop: &watch::Receiver<bool>) {
-    let _ = stop.clone().wait_for(|requested| *requested).await;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Drain {
+    Accepting,
+    Stop,
+    Rotate,
+}
+
+impl Drain {
+    pub(crate) fn requested(self) -> bool {
+        self != Self::Accepting
+    }
+}
+
+pub(crate) async fn requested(stop: &watch::Receiver<Drain>) -> Drain {
+    stop.clone()
+        .wait_for(|mode| mode.requested())
+        .await
+        .map_or(Drain::Stop, |mode| *mode)
 }
 
 #[cfg(unix)]
@@ -32,7 +48,7 @@ pub(super) fn signal() -> Result<impl Future<Output = ()>> {
 pub(super) async fn run(
     signal: impl Future<Output = ()>,
     grace: Duration,
-    stop: watch::Sender<bool>,
+    stop: watch::Sender<Drain>,
     serving: impl Future<Output = Result<()>>,
 ) -> Result<()> {
     tokio::pin!(serving);
@@ -42,7 +58,7 @@ pub(super) async fn run(
         result = &mut serving => return result,
     }
     let deadline = Instant::now() + grace;
-    stop.send_replace(true);
+    stop.send_replace(Drain::Stop);
     eprintln!(
         "Server: shutdown requested; drain deadline is {}s",
         grace.as_secs()
