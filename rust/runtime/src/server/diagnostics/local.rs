@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::net::{Ipv6Addr, SocketAddr};
@@ -9,10 +8,11 @@ use std::{fs, io};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpSocket, TcpStream, UnixListener, UnixStream};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, timeout, timeout_at};
 
-use super::{Event, Listeners, Status};
-use crate::server::{USAGE, config::valid_name};
+use super::{Event, Listeners, Status, Statuses};
+use crate::server::{Candidate, ManagementRequest, USAGE, config::valid_name};
 use crate::{Context, Result};
 
 const TRANSACTION_LIMIT: Duration = Duration::from_secs(4);
@@ -83,7 +83,12 @@ impl Endpoint {
         })
     }
 
-    pub async fn serve(self, statuses: &BTreeMap<&str, Status>) -> Result<()> {
+    pub async fn serve(
+        self,
+        statuses: &Statuses,
+        config: &Path,
+        requests: mpsc::Sender<ManagementRequest>,
+    ) -> Result<()> {
         loop {
             let (stream, _) = self
                 .listener
@@ -92,7 +97,11 @@ impl Endpoint {
                 .context("accept diagnostics connection")?;
             if peer_is_owner(&stream) {
                 // One transaction at a time bounds local work and opt-in probes.
-                let _ = timeout(TRANSACTION_LIMIT, respond(stream, statuses)).await;
+                let _ = timeout(
+                    TRANSACTION_LIMIT,
+                    respond(stream, statuses, config, &requests),
+                )
+                .await;
             }
         }
     }
@@ -116,11 +125,10 @@ pub(in crate::server) async fn query(args: &[OsString]) -> Result<u8> {
                 .collect::<Option<Vec<_>>>();
             match (command.to_str(), fields.as_deref()) {
                 (Some("status"), Some([])) => (socket, "status\n".into()),
-                (Some("status"), Some([name])) if valid_name(name) => {
-                    (socket, format!("status {name}\n"))
-                }
-                (Some("check"), Some([name])) if valid_name(name) => {
-                    (socket, format!("check {name}\n"))
+                (Some(command @ ("status" | "check" | "preflight" | "add")), Some([name]))
+                    if valid_name(name) =>
+                {
+                    (socket, format!("{command} {name}\n"))
                 }
                 (Some("check"), Some([name, "--http-path", path]))
                     if valid_name(name) && valid_http_path(path) =>
@@ -176,7 +184,12 @@ async fn exchange(path: &Path, request: &str) -> Result<(u8, String)> {
     Ok((code, report))
 }
 
-async fn respond(mut stream: UnixStream, statuses: &BTreeMap<&str, Status>) -> io::Result<()> {
+async fn respond(
+    mut stream: UnixStream,
+    statuses: &Statuses,
+    config: &Path,
+    requests: &mpsc::Sender<ManagementRequest>,
+) -> io::Result<()> {
     let mut request = String::new();
     BufReader::new(&mut stream)
         .take(MAX_COMMAND)
@@ -193,7 +206,7 @@ async fn respond(mut stream: UnixStream, statuses: &BTreeMap<&str, Status>) -> i
     let (code, report) = match (verb, name, path, host, fields.next()) {
         (Some("status"), None, None, None, None) => {
             let mut report = String::new();
-            for (name, status) in statuses {
+            for (name, status) in statuses.lock().unwrap().iter() {
                 writeln!(report, "{}", status_line(name, status)).unwrap();
             }
             (0, report)
@@ -204,10 +217,19 @@ async fn respond(mut stream: UnixStream, statuses: &BTreeMap<&str, Status>) -> i
                 && host.is_none_or(valid_http_host)
                 && (verb == Some("check") || path.is_none()) =>
         {
-            match statuses.get(name) {
-                Some(status) if verb == Some("check") => check(name, status, path, host).await,
-                Some(status) => (0, format!("{}\n", status_line(name, status))),
+            let status = statuses.lock().unwrap().get(name).cloned();
+            match status {
+                Some(status) if verb == Some("check") => check(name, &status, path, host).await,
+                Some(status) => (0, format!("{}\n", status_line(name, &status))),
                 None => (2, format!("Unknown tunnel: {name}\n")),
+            }
+        }
+        (Some(command @ ("preflight" | "add")), Some(name), None, None, None)
+            if valid_name(name) =>
+        {
+            match manage_tunnel(name, command == "add", config, requests).await {
+                Ok(report) => (0, report),
+                Err(error) => (1, format!("{name}: {command} failed: {error}\n")),
             }
         }
         _ => (2, "Invalid diagnostics request\n".into()),
@@ -215,6 +237,31 @@ async fn respond(mut stream: UnixStream, statuses: &BTreeMap<&str, Status>) -> i
     stream.write_u8(code).await?;
     stream.write_all(report.as_bytes()).await?;
     stream.shutdown().await
+}
+
+async fn manage_tunnel(
+    name: &str,
+    add: bool,
+    config: &Path,
+    requests: &mpsc::Sender<ManagementRequest>,
+) -> Result<String> {
+    // Only this Server's startup configuration may supply a new entry. Read
+    // it on a blocking worker so live TCP flows can continue while it loads.
+    let config = config.to_owned();
+    let name = name.to_owned();
+    let candidate = tokio::task::spawn_blocking(move || Candidate::read(&config, &name))
+        .await
+        .context("read tunnel entry")??;
+    let (reply, response) = oneshot::channel();
+    requests
+        .send(ManagementRequest {
+            candidate,
+            add,
+            reply,
+        })
+        .await
+        .map_err(|_| "Server stopped accepting tunnel changes")?;
+    response.await.context("receive tunnel operation result")?
 }
 
 fn status_line(name: &str, status: &Status) -> String {

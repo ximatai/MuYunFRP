@@ -1,10 +1,12 @@
 """Verify configured tunnel isolation with actual Server and Agent binaries."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 import secrets
 import socket
+import subprocess
 import tempfile
 
 from run_local_smoke import (
@@ -48,6 +50,92 @@ def ready(server, names):
 def forward(open_port, target, payload):
     with connect(open_port) as client, accepted(target) as upstream:
         exchange(client, upstream, payload)
+
+
+def check_online_add(bin_dir, directory):
+    config = directory / "online.toml"
+    admin = directory / "online-admin"
+    admin.mkdir(mode=0o700)
+    endpoint = admin / "admin.sock"
+    token = secrets.token_urlsafe(24)
+    beta_token = secrets.token_urlsafe(24)
+    (directory / "online-beta.token").write_text(beta_token)
+    server_bin = bin_dir / "muyun-frp-server"
+    agent_bin = bin_dir / "muyun-frp-agent"
+
+    def query(command, name):
+        result = subprocess.run(
+            [server_bin, command, "--socket", endpoint, name],
+            capture_output=True, text=True, timeout=TIMEOUT,
+        )
+        assert token not in result.stdout + result.stderr
+        assert beta_token not in result.stdout + result.stderr
+        return result.returncode, result.stdout + result.stderr
+
+    def start_agent(stack, listen_port, target, credential):
+        agent = Process(
+            stack, [agent_bin, "--reconnect", f"127.0.0.1:{listen_port}", "localhost",
+                    f"127.0.0.1:{port(target)}", "ca.pem"], directory, credential,
+        )
+        agent.expect("Agent authenticated")
+        return agent
+
+    with ExitStack() as stack:
+        alpha_target, beta_target = reserve(stack), reserve(stack)
+        alpha_target.listen()
+        beta_target.listen()
+        beta_agent_reservation, beta_tcp_reservation = reserve(stack), reserve(stack)
+        beta_agent_port, beta_tcp_port = port(beta_agent_reservation), port(beta_tcp_reservation)
+        initial = (TLS + 'diagnostics_socket = "online-admin/admin.sock"\n'
+                   + tunnel("alpha", 0, 0, 'token_env = "MUYUN_FRP_TOKEN"'))
+        beta = tunnel("beta", beta_agent_port, beta_tcp_port, 'token_file = "online-beta.token"')
+        config.write_text(initial)
+        server = Process(stack, [server_bin, "--config", config], directory.parent, token)
+        addresses = ready(server, {"alpha"})
+        beta_agent_reservation.close()
+        beta_tcp_reservation.close()
+        alpha_tcp = addresses["alpha", "TCP listener"]
+        start_agent(stack, addresses["alpha", "Agent listener"], alpha_target, token)
+        server.expect("Tunnel alpha: Agent authenticated")
+
+        with connect(alpha_tcp) as client, accepted(alpha_target) as upstream:
+            assert query("preflight", "beta")[0] == 1
+            config.write_text(initial + beta + beta)
+            assert "duplicate tunnel name" in query("preflight", "beta")[1]
+            config.write_text(initial + tunnel("beta", beta_agent_port, alpha_tcp,
+                                               'token_file = "online-beta.token"'))
+            assert "conflicts with tunnel alpha" in query("preflight", "beta")[1]
+            config.write_text(initial + tunnel("beta", beta_agent_port, beta_tcp_port,
+                                               'token_env = "MUYUN_FRP_TOKEN"'))
+            assert "credential matches tunnel alpha" in query("add", "beta")[1]
+            config.write_text(initial + beta)
+            assert query("preflight", "beta")[0] == 0
+            assert query("status", "beta")[0] == 2
+            # Another owner can claim a port after preflight. Applying must
+            # check both again and drop the first listener on any failure.
+            with socket.create_server(("127.0.0.1", beta_tcp_port)):
+                assert "bind TCP listener" in query("add", "beta")[1]
+                with socket.create_server(("127.0.0.1", beta_agent_port)):
+                    pass
+            forward(alpha_tcp, alpha_target, b"existing tunnel accepts new flows after failed add")
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(lambda _: query("add", "beta"), range(2)))
+            assert sorted(code for code, _ in results) == [0, 1], results
+            assert any("has already been added" in report for _, report in results), results
+            assert "agent=offline" in query("status", "beta")[1]
+            beta_agent = start_agent(stack, beta_agent_port, beta_target, beta_token)
+            server.expect("Tunnel beta: Agent authenticated")
+            assert "agent=online" in query("status", "beta")[1]
+            forward(beta_tcp_port, beta_target, b"live-added tunnel forwards")
+            exchange(client, upstream, b"existing stream survived all operations")
+
+        assert config.read_text() == initial + beta
+        server.stop()
+        restarted = Process(stack, [server_bin, "--config", config], directory.parent, token)
+        assert ready(restarted, {"alpha", "beta"})["beta", "TCP listener"] == beta_tcp_port
+        beta_agent.expect("Agent authenticated")
+        forward(beta_tcp_port, beta_target, b"file-backed entry restored after restart")
+        print("Online preflight and add preserved existing connections and recovered from a late bind conflict")
 
 
 def check_configured(bin_dir, directory):
@@ -224,3 +312,7 @@ if __name__ == "__main__":
         directory.mkdir(mode=0o700)
         make_certs(directory)
         check_configured(options.bin_dir.resolve(), directory)
+    with tempfile.TemporaryDirectory(prefix="mfrp-add-", dir="/tmp") as scratch:
+        directory = Path(scratch)
+        make_certs(directory)
+        check_online_add(options.bin_dir.resolve(), directory)

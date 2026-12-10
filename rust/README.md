@@ -158,7 +158,21 @@ MUYUN_FRP_TOKEN="$(cat "$config_dir/beta.token")" target/debug/muyun-frp-agent -
 - 配置文件无法读取、TOML 或字段结构错误、缺少隧道、名称缺失或无效，以及共享 TLS 配置错误会使 Server 退出。名称允许 1 至 64 个 ASCII 字母、数字、连字符或下划线，区分大小写。
 - 重复名称的条目均跳过。按文件顺序启动，先成功启动的隧道保留监听地址和凭据。后续隧道出现监听地址冲突或 token 值重复时跳过，并报告已有隧道名。
 - 地址或凭据无效、端口被占用等启动问题仅影响对应隧道。第二个监听绑定失败时立即关闭第一个监听。只要有一条隧道成功启动，Server 就继续运行。全部启动失败时返回非零退出码。
-- 修改配置或释放受占用的端口后，通过重启 Server 重新加载整份文件。带 `--reconnect` 的 Agent 会重新连接，业务客户端可在入口恢复后建立新连接。
+- 修改已启动的隧道或共享 TLS 等进程配置时，通过重启 Server 重新加载整份文件。带 `--reconnect` 的 Agent 会重新连接，业务客户端可在入口恢复后建立新连接。
+
+### 在线新增一条隧道
+
+以 `--config` 启动并启用[本机诊断](#查询本机隧道状态)后，在原 TOML 中保存新的 `[[tunnels]]` 条目。下面以新增 `gamma` 为例。建议为新条目生成独立的 `token_file`；使用 `token_env` 时，该变量须已存在于运行中 Server 的环境。用 Server 的运行用户执行：
+
+```sh
+target/debug/muyun-frp-server preflight --socket "$config_dir/admin/frp.sock" gamma
+target/debug/muyun-frp-server add --socket "$config_dir/admin/frp.sock" gamma
+target/debug/muyun-frp-server status --socket "$config_dir/admin/frp.sock" gamma
+```
+
+`preflight` 检查指定条目的名称、凭据和监听地址，并短暂绑定两个端口确认可用后释放。它不会为之后的 `add` 保留端口。 `add` 会重读文件并做同样的检查，两个监听都成功后才接纳新隧道。先前已启动的同名隧道不能通过此命令替换。失败会给出阶段和原因，释放本次申请的端口，其他隧道继续服务。命令成功返回 `0`，条目校验或绑定失败返回 `1`，无效用法或无法访问诊断入口返回 `2`。
+
+操作只应用指定条目，沿用启动时装载的 TLS 和诊断配置。以后重启仍使用 TOML 文件，因此请保留新增条目。 `add` 返回实际监听地址，初始 Agent 为离线。启动对应 Agent 后，用 `status` 确认会话已鉴权，再用 `check` 或实际业务请求核对目标。
 
 ## 计划停止和重启
 

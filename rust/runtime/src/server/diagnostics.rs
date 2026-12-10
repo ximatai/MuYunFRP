@@ -1,4 +1,3 @@
-#[cfg(not(unix))]
 use std::collections::BTreeMap;
 #[cfg(not(unix))]
 use std::ffi::OsString;
@@ -12,6 +11,12 @@ use tokio::net::TcpListener;
 
 #[cfg(not(unix))]
 use crate::Result;
+#[cfg(not(unix))]
+use crate::server::ManagementRequest;
+#[cfg(not(unix))]
+use tokio::sync::mpsc;
+
+pub(super) type Statuses = Mutex<BTreeMap<String, Arc<Status>>>;
 
 #[cfg(unix)]
 mod local;
@@ -27,7 +32,12 @@ impl Endpoint {
         Err("local diagnostics require Unix sockets".into())
     }
 
-    pub async fn serve(self, _: &BTreeMap<&str, Status>) -> Result<()> {
+    pub async fn serve(
+        self,
+        _: &Statuses,
+        _: &Path,
+        _: mpsc::Sender<ManagementRequest>,
+    ) -> Result<()> {
         Err("local diagnostics require Unix sockets".into())
     }
 }
