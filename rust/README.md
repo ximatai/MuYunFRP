@@ -10,18 +10,22 @@
 | `protocol/` | 实验版协议标识、消息编解码和流控参数 |
 | `docs/` | 架构设计与上线切换条件 |
 
-## Linux x86_64 构建产物
+## 构建产物
 
-当前候选版本为 **3.0.0-rc.2**，对应标签 `rust-v3.0.0-rc.2`。GitHub Actions 的 **Rust CI and package** 工作流生成 `muyun-frp-rust-<版本>-linux-x86_64.tar.gz` 和 `SHA256SUMS`。CI 解包后使用包内的 Server 和 Agent 做实际进程验收。下载并解开 Actions 的产物 ZIP 后，在该目录执行：
+GitHub Actions 的 **Rust CI and package** 为 Linux x86_64 和 macOS Apple Silicon 分别打包。每个归档包含 Server、Agent 和部署文档。`3.0.0-rc.2` 的 Release 归档只有 Linux x86_64。macOS ARM64 归档从启用双平台构建后的标签开始随 Release 提供，亦可从对应的 Actions 构建下载。
+
+从 Release 下载对应平台的归档及 `SHA256SUMS`。如果下载的是 Actions 产物 ZIP，先解开 ZIP。将选定的归档和 `SHA256SUMS` 放在同一空目录，用实际下载的版本替换 `<版本>`：
 
 ```sh
-sha256sum -c SHA256SUMS
-tar -xzf muyun-frp-rust-*-linux-x86_64.tar.gz
+package='muyun-frp-rust-<版本>-macos-arm64'
+shasum -a 256 --ignore-missing -c SHA256SUMS &&
+  tar -xzf "$package.tar.gz" &&
+  cd "$package"
 ```
 
-进入解包目录，可直接使用其中的 `./muyun-frp-server` 和 `./muyun-frp-agent`，下文从源码构建的例子对应使用 `target/debug/` 下的两个程序。
+Linux 使用对应的 `linux-x86_64` 包名，可用 `sha256sum --ignore-missing -c SHA256SUMS` 校验。进入解包目录后可直接使用 `./muyun-frp-server` 和 `./muyun-frp-agent`，从源码构建时这两个程序位于 `target/debug/`。
 
-Rust 发布标签使用 `rust-v<版本>`，版本须匹配 Cargo 工作区版本。推送标签后，CI 通过才会把本次验收过的压缩包和校验和附到 GitHub Release 草稿。维护者复核草稿里的包、校验和及发布说明后手动公开。Rust 首版不标为仓库的 Latest Release。
+Rust 发布标签使用 `rust-v<版本>`，版本须匹配 Cargo 工作区版本。推送标签后，两个平台的 CI 都通过才会把归档及统一校验和附到 GitHub Release 草稿。维护者复核包、校验和及发布说明后公开。Rust 预发布不标为仓库的 Latest Release。
 
 ## 运行本机示例
 

@@ -4,13 +4,25 @@ MuYunFRP 是一个自托管的 TCP 内网穿透工具。公网 Server 接收业�
 
 ## 下载与安装
 
-当前 Rust 候选版本为 **3.0.0-rc.2**，提供 Linux x86_64 的 Server 和 Agent。预发布公开后，可从 [GitHub Releases](https://github.com/ximatai/MuYunFRP/releases) 下载 `muyun-frp-rust-3.0.0-rc.2-linux-x86_64.tar.gz` 和 `SHA256SUMS`。草稿阶段可从[对应标签的 GitHub Actions 构建](https://github.com/ximatai/MuYunFRP/actions/workflows/rust.yml?query=branch%3Arust-v3.0.0-rc.2)下载并解开构建产物 ZIP。将归档和校验和放在同一个空目录后执行：
+从 [GitHub Releases](https://github.com/ximatai/MuYunFRP/releases) 选择对应平台的归档和 `SHA256SUMS`。也可以在 [GitHub Actions](https://github.com/ximatai/MuYunFRP/actions/workflows/rust.yml) 下载指定构建的产物 ZIP，先解开 ZIP，再校验其中的归档。
+
+| 平台 | 归档 |
+| --- | --- |
+| Linux x86_64 | `muyun-frp-rust-<版本>-linux-x86_64.tar.gz` |
+| macOS Apple Silicon | `muyun-frp-rust-<版本>-macos-arm64.tar.gz` |
+
+`3.0.0-rc.2` 的 Release 归档只有 Linux x86_64。macOS ARM64 归档从启用双平台构建后的标签开始随 Release 提供，亦可从对应的 Actions 构建下载。
+
+将选定的归档和 `SHA256SUMS` 放在同一空目录。以下以 macOS 为例，把 `<版本>` 替换为实际下载的版本：
 
 ```sh
-sha256sum -c SHA256SUMS &&
-  tar -xzf muyun-frp-rust-3.0.0-rc.2-linux-x86_64.tar.gz &&
-  cd muyun-frp-rust-3.0.0-rc.2-linux-x86_64
+package='muyun-frp-rust-<版本>-macos-arm64'
+shasum -a 256 --ignore-missing -c SHA256SUMS &&
+  tar -xzf "$package.tar.gz" &&
+  cd "$package"
 ```
+
+Linux 使用对应的 `linux-x86_64` 包名，可用 `sha256sum --ignore-missing -c SHA256SUMS` 校验。
 
 解包后可直接运行 `./muyun-frp-server` 和 `./muyun-frp-agent`。从[本机快速开始](rust/README.md#运行本机示例)验证转发，再按需要选择入口：
 

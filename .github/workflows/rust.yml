@@ -18,14 +18,25 @@ permissions:
 
 env:
   RUST_VERSION: '1.100.1'
-  RELEASE_TARGET: x86_64-unknown-linux-musl
 
 jobs:
-  linux:
-    runs-on: ubuntu-24.04
+  package:
+    name: Package (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - platform: macos-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
-    outputs:
-      package: ${{ steps.package.outputs.name }}
+    env:
+      RELEASE_PLATFORM: ${{ matrix.platform }}
+      RELEASE_TARGET: ${{ matrix.target }}
     defaults:
       run:
         shell: bash
@@ -34,10 +45,21 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Install the toolchain and test dependencies
+      - name: Install Linux test and build dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends musl-tools nginx
+      - name: Prepare the macOS runner
+        if: runner.os == 'macOS'
+        run: |
+          test "$(uname -m)" = arm64
+          if [[ ! -x "$(brew --prefix openssl@3)/bin/openssl" ]]; then
+            brew install openssl@3
+          fi
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+      - name: Install the toolchain
+        run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal \
             --component rustfmt --component clippy --target "$RELEASE_TARGET"
       - name: Check and test the workspace
@@ -45,7 +67,7 @@ jobs:
           cargo +"$RUST_VERSION" fmt --all -- --check
           cargo +"$RUST_VERSION" clippy --locked --workspace --all-targets -- -D warnings
           cargo +"$RUST_VERSION" test --locked --workspace
-      - name: Build and package Linux x86_64
+      - name: Build and package for the target
         id: package
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
@@ -64,7 +86,7 @@ jobs:
 
           cargo +"$RUST_VERSION" build --locked --release --target "$RELEASE_TARGET" \
             -p muyun-frp-server -p muyun-frp-agent
-          package="muyun-frp-rust-$version-linux-x86_64"
+          package="muyun-frp-rust-$version-$RELEASE_PLATFORM"
           stage="$RUNNER_TEMP/$package"
           mkdir -p "$stage/docs" "$RUNNER_TEMP/dist"
           install -m 755 "target/$RELEASE_TARGET/release/muyun-frp-server" \
@@ -72,27 +94,49 @@ jobs:
           install -m 644 ../LICENSE README.md "$stage/"
           install -m 644 docs/*.md docs/nginx-*.conf "$stage/docs/"
           # Link to the checked-out source for references outside the archive.
-          source_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA"
-          sed -i "s|(\.\./\.\./docs/protocol\.md)|($source_url/docs/protocol.md)|" \
-            "$stage/docs/architecture.md"
-          sed -i \
-            -e "s|(\.\./server/tests/transport-comparison\.md)|($source_url/rust/server/tests/transport-comparison.md)|" \
-            -e "s|(\.\./server/tests/support/dynamic_streams\.rs)|($source_url/rust/server/tests/support/dynamic_streams.rs)|" \
-            -e "s|(\.\./runtime/src/session/tests\.rs)|($source_url/rust/runtime/src/session/tests.rs)|" \
-            "$stage/docs/transport-proposal.md"
+          python3 - "$stage" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA" <<'PY'
+          from pathlib import Path
+          import sys
+
+          stage, source_url = sys.argv[1:]
+          references = {
+              "architecture.md": {
+                  "../../docs/protocol.md": "docs/protocol.md",
+              },
+              "transport-proposal.md": {
+                  "../server/tests/transport-comparison.md": "rust/server/tests/transport-comparison.md",
+                  "../server/tests/support/dynamic_streams.rs": "rust/server/tests/support/dynamic_streams.rs",
+                  "../runtime/src/session/tests.rs": "rust/runtime/src/session/tests.rs",
+              },
+          }
+          for name, links in references.items():
+              path = Path(stage, "docs", name)
+              content = path.read_text()
+              for relative, repository_path in links.items():
+                  content = content.replace(f"({relative})", f"({source_url}/{repository_path})")
+              path.write_text(content)
+          PY
           tar -czf "$RUNNER_TEMP/dist/$package.tar.gz" -C "$RUNNER_TEMP" "$package"
-          (cd "$RUNNER_TEMP/dist" && sha256sum "$package.tar.gz" > SHA256SUMS)
+          (cd "$RUNNER_TEMP/dist" && shasum -a 256 "$package.tar.gz" > SHA256SUMS)
           echo "name=$package" >> "$GITHUB_OUTPUT"
       - name: Test the extracted package
         env:
           PACKAGE: ${{ steps.package.outputs.name }}
         run: |
-          (cd "$RUNNER_TEMP/dist" && sha256sum -c SHA256SUMS)
+          (cd "$RUNNER_TEMP/dist" && shasum -a 256 -c SHA256SUMS)
           unpacked=$(mktemp -d "$RUNNER_TEMP/rust-package.XXXXXX")
           tar -xzf "$RUNNER_TEMP/dist/$PACKAGE.tar.gz" -C "$unpacked"
-          for scenario in local_smoke multi_tunnel tunnel_diagnostics session_recovery graceful_shutdown token_rotation nginx_pilot; do
-            python3 -B "server/tests/run_$scenario.py" --bin-dir "$unpacked/$PACKAGE"
+          bin_dir="$unpacked/$PACKAGE"
+          if [[ "$RELEASE_PLATFORM" == macos-arm64 ]]; then
+            test "$(lipo -archs "$bin_dir/muyun-frp-server")" = arm64
+            test "$(lipo -archs "$bin_dir/muyun-frp-agent")" = arm64
+          fi
+          for scenario in local_smoke multi_tunnel tunnel_diagnostics session_recovery graceful_shutdown token_rotation; do
+            python3 -B "server/tests/run_$scenario.py" --bin-dir "$bin_dir"
           done
+          if [[ "$RELEASE_PLATFORM" == linux-x86_64 ]]; then
+            python3 -B server/tests/run_nginx_pilot.py --bin-dir "$bin_dir"
+          fi
       - name: Upload the verified package
         uses: actions/upload-artifact@v6
         with:
@@ -102,24 +146,33 @@ jobs:
 
   release-draft:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/rust-v')
-    needs: linux
+    needs: package
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: write
     steps:
-      - name: Download this run's verified package
+      - name: Download this run's verified packages
         uses: actions/download-artifact@v7
         with:
-          name: ${{ needs.linux.outputs.package }}
+          pattern: muyun-frp-rust-*
           path: ${{ runner.temp }}/dist
       - name: Create the Rust release draft
         shell: bash
         working-directory: ${{ runner.temp }}/dist
         env:
           GH_TOKEN: ${{ github.token }}
-          PACKAGE: ${{ needs.linux.outputs.package }}
         run: |
+          version=${GITHUB_REF_NAME#rust-v}
+          archives=()
+          for platform in linux-x86_64 macos-arm64; do
+            package="muyun-frp-rust-$version-$platform"
+            archive="$package.tar.gz"
+            (cd "$package" && sha256sum "$archive" | cmp - SHA256SUMS)
+            mv "$package/$archive" .
+            archives+=("$archive")
+          done
+          sha256sum "${archives[@]}" > SHA256SUMS
           sha256sum --strict -c SHA256SUMS
           tag_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$GITHUB_REF_NAME" --jq .sha)
           if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
@@ -127,14 +180,13 @@ jobs:
             exit 1
           fi
 
-          printf -v notes 'Linux x86_64 Server and Agent. The archive includes installation instructions and an Nginx pilot configuration.\n\nTested commit: %s\nCI run: %s\n' \
+          printf -v notes 'Linux x86_64 and macOS ARM64 Server and Agent. Each archive includes installation instructions and Nginx examples.\n\nTested commit: %s\nCI run: %s\n' \
             "$GITHUB_SHA" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          version=${GITHUB_REF_NAME#rust-v}
           release_flags=()
           if [[ ${version%%+*} == *-* ]]; then
             release_flags+=(--prerelease)
           fi
-          gh release create "$GITHUB_REF_NAME" "$PACKAGE.tar.gz" SHA256SUMS \
+          gh release create "$GITHUB_REF_NAME" "${archives[@]}" SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --verify-tag --draft --latest=false \
             "${release_flags[@]}" --title "MuYunFRP Rust $version" \
             --notes "$notes"
