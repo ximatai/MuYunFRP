@@ -1,0 +1,89 @@
+name: Rust CI and package
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master, codex/rust-rewrite]
+    tags: ['rust-v*']
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust.yml'
+      - LICENSE
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: '1.100.1'
+  RELEASE_TARGET: x86_64-unknown-linux-musl
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install the toolchain and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends musl-tools nginx
+          rustup toolchain install "$RUST_VERSION" --profile minimal \
+            --component rustfmt --component clippy --target "$RELEASE_TARGET"
+      - name: Check and test the workspace
+        run: |
+          cargo +"$RUST_VERSION" fmt --all -- --check
+          cargo +"$RUST_VERSION" clippy --locked --workspace --all-targets -- -D warnings
+          cargo +"$RUST_VERSION" test --locked --workspace
+      - name: Build and package Linux x86_64
+        id: package
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          version=$(cargo +"$RUST_VERSION" metadata --locked --no-deps --format-version 1 |
+            python3 -c 'import json, sys
+          packages = {p["name"]: p["version"] for p in json.load(sys.stdin)["packages"]}
+          if packages["muyun-frp-server"] != packages["muyun-frp-agent"]:
+              sys.exit("Server and Agent versions differ")
+          print(packages["muyun-frp-server"])')
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "rust-v$version" ]]; then
+            echo "Rust tag must match the workspace version: rust-v$version" >&2
+            exit 1
+          fi
+
+          cargo +"$RUST_VERSION" build --locked --release --target "$RELEASE_TARGET" \
+            -p muyun-frp-server -p muyun-frp-agent
+          package="muyun-frp-rust-$version-linux-x86_64"
+          stage="$RUNNER_TEMP/$package"
+          mkdir -p "$stage/docs" "$RUNNER_TEMP/dist"
+          install -m 755 "target/$RELEASE_TARGET/release/muyun-frp-server" \
+            "target/$RELEASE_TARGET/release/muyun-frp-agent" "$stage/"
+          install -m 644 ../LICENSE README.md "$stage/"
+          install -m 644 docs/*.md docs/nginx-pilot.conf "$stage/docs/"
+          tar -czf "$RUNNER_TEMP/dist/$package.tar.gz" -C "$RUNNER_TEMP" "$package"
+          (cd "$RUNNER_TEMP/dist" && sha256sum "$package.tar.gz" > SHA256SUMS)
+          echo "name=$package" >> "$GITHUB_OUTPUT"
+      - name: Test the extracted package
+        env:
+          PACKAGE: ${{ steps.package.outputs.name }}
+        run: |
+          (cd "$RUNNER_TEMP/dist" && sha256sum -c SHA256SUMS)
+          unpacked=$(mktemp -d "$RUNNER_TEMP/rust-package.XXXXXX")
+          tar -xzf "$RUNNER_TEMP/dist/$PACKAGE.tar.gz" -C "$unpacked"
+          for scenario in local_smoke multi_tunnel tunnel_diagnostics session_recovery graceful_shutdown nginx_pilot; do
+            python3 -B "server/tests/run_$scenario.py" --bin-dir "$unpacked/$PACKAGE"
+          done
+      - name: Upload the verified package
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error

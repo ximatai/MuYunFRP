@@ -10,6 +10,17 @@
 | `protocol/` | 实验版协议标识、消息编解码和流控参数 |
 | `docs/` | 架构设计与上线切换条件 |
 
+## Linux x86_64 构建产物
+
+GitHub Actions 的 **Rust CI and package** 工作流生成 `muyun-frp-rust-<版本>-linux-x86_64.tar.gz` 和 `SHA256SUMS`。CI 解包后使用包内的 Server 和 Agent 做实际进程验收。下载并解开 Actions 的产物 ZIP 后，在该目录执行：
+
+```sh
+sha256sum -c SHA256SUMS
+tar -xzf muyun-frp-rust-*-linux-x86_64.tar.gz
+```
+
+进入解包目录，可直接使用其中的 `./muyun-frp-server` 和 `./muyun-frp-agent`，下文从源码构建的例子对应使用 `target/debug/` 下的两个程序。Rust 候选标签使用 `rust-v<版本>`，版本须匹配 Cargo 工作区版本。标签运行仍只生成 Actions 产物，GitHub Release 由维护者在候选验收后发布。
+
 ## 运行本机示例
 
 需要稳定版 Rust、Python 3 和支持 `req -addext` 的 OpenSSL。在仓库的 `rust/` 目录执行。示例使用三个本地端口，可按需改成空闲端口。两个 Server 监听地址也支持端口 `0`，实际端口会记入日志。
