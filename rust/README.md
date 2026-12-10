@@ -55,6 +55,10 @@ cargo build --locked --workspace
   export MUYUN_FRP_TOKEN
   python3 -m http.server 18082 --bind 127.0.0.1 --directory "$scratch/www" &
   target_pid=$!
+  while ! (exec 3<>/dev/tcp/127.0.0.1/18082) 2>/dev/null; do
+    kill -0 "$target_pid"
+    sleep 0.1
+  done
   target/debug/muyun-frp-server 127.0.0.1:18080 127.0.0.1:18081 \
     "$scratch/server.pem" "$scratch/server.key" &
   server_pid=$!
